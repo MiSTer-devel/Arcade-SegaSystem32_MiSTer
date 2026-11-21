@@ -8,7 +8,7 @@
 // centering, global offsets, end codes), clip (inclusive + exclusive,
 // sext-12 fields), jump (+global offsets), abort. The walk is BOUNDED
 // at 8192 commands exactly like MAME sprite_render_list (segas32_v.cpp
-// 1566, `numentries++ < 0x20000/16`). The bound and `abort` input keep
+// 1674 in master c3d9dcd2d8d, `numentries++ < 0x20000/16`). The bound and `abort` input keep
 // malformed/cyclic lists finite. Pattern data comes from sprite RAM (little-endian 32-bit pairs) or sprite ROM (32_BE dwords,
 // bank = 2 bits of packet word 3). Zoom: 16.16 accumulators,
 // hzoom = (src_px << 16)/dstw, vzoom = (srch << 16)/dsth via an

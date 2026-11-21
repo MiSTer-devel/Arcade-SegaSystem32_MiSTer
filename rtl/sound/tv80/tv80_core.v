@@ -22,6 +22,32 @@
 // TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE 
 // SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+// S32 changes to upstream tv80 (each is marked "S32:" where it is made, in
+// this file and in tv80_mcode.v; found and gated by sim/tv80_zexall,
+// sim/tv80_lockstep and sim/tv80_int, docs/OPEN-QUESTIONS.md Q71):
+//   - clock-enable pass-through (2026-07)
+//   - the R register is always built: LD A,R read 0 and LD R,A did nothing
+//   - LD A,R took S and Z from I
+//   - DD CB d xx / FD CB d xx with a register in the low three bits
+//     (undocumented) stopped the core for good; they now do the (IX+d)
+//     operation and copy the result into the register
+//   - INC DE / DEC DE behind a DD or FD prefix stepped BC
+//   - ED 7E is IM 2 and ED 77 a NOP (they were swapped)
+//   - a mode 2 interrupt takes 19 clocks (was 21), an NMI 11 (was 15)
+//   - bus cycles put where the chip has them: EX (SP),HL (read, read,
+//     write, write), RLD/RRD (the (HL) read before the internal clocks),
+//     INI/IND/INIR/INDR (fetch 5 clocks, write 3)
+//   - flag bits 5 and 3 of LD A,I / LD A,R / IN r,(C), of SCF/CCF (the
+//     "Q" rule) and of BIT n,(HL) / BIT n,(IX+d) (MEMPTR, a new register);
+//     H, P/V, N and C of the block I/O group; the flags of a block
+//     instruction between two of its rounds; the NMOS part's P/V = 0 when
+//     an interrupt follows LD A,I or LD A,R
+//   - MEMPTR is loaded with 0066h on an NMI entry
+//   - a reset leaves the EXX flip-flop alone (upstream cleared it, which
+//     swapped BC/DE/HL with the other set after an odd number of EXX)
+//   - a reset leaves AF, AF' and SP alone; FFFFh is their power-up value
+//     (upstream loaded it at every reset)
+
 `define TV80DELAY
 
 module tv80_core (/*AUTOARG*/
@@ -94,11 +120,21 @@ module tv80_core (/*AUTOARG*/
 
   // Registers
   reg [7:0]     ACC, F;
+  // S32: SCF and CCF. On a Zilog Z80 their flag bits 5 and 3 are
+  // A | F when the instruction before did not write the flags, and plain A
+  // when it did (the "Q" latch of the published SCF/CCF tests; MAME z80.lst
+  // 0037/003F). Fmod collects "this instruction wrote F through the flag
+  // logic" (not POP AF or EX AF,AF', which load F as data); Fmod_prev is
+  // that for the instruction before.
+  reg           Fmod, Fmod_prev;
+
   reg [7:0]     Ap, Fp;
   reg [7:0]     I;
-`ifdef TV80_REFRESH
+  // S32: the refresh counter R is always built. Upstream keeps it under
+  // TV80_REFRESH together with the refresh address on A, so without that
+  // define LD A,R read 0 and LD R,A did nothing. Only the refresh ADDRESS
+  // and /RFSH stay optional (nothing on the sound board uses them).
   reg [7:0]     R;
-`endif
   reg [15:0]    SP, PC;
   reg [7:0]     RegDIH;
   reg [7:0]     RegDIL;
@@ -113,6 +149,28 @@ module tv80_core (/*AUTOARG*/
   reg           RegWEH;
   reg           RegWEL;
   reg           Alternate;
+  // S32: the EXX flip-flop is not reset. On the chip the flip-flops that
+  // say which register of each pair is the main one "have no reset logic"
+  // (K. Shirriff, "Down to the silicon: how the Z80's registers are
+  // implemented", 2014, note 7), and MAME's Z80 keeps its register sets
+  // through a reset (z80.cpp device_reset touches PC, I, R, IFF and
+  // MEMPTR only). Upstream cleared it, which swapped BC/DE/HL with
+  // BC'/DE'/HL' at a reset that followed an odd number of EXX: Rad Rally's
+  // sound program, reset in mid-run by the V60 (OPEN-QUESTIONS Q74), then
+  // pushed the other set's C (sim/zset_lockstep.sh, Q71). Power-up only.
+  initial Alternate = 1'b0;
+  // S32: nor are AF, AF' and SP. A reset clears PC, I, R and the interrupt
+  // flip-flops and sets mode 0, nothing else: G. Devic's tests on the chip
+  // ("Z80 undocumented behavior", 2014: "the reset sequence does not change
+  // register values", SP "is not initialized in any way by the reset
+  // sequence", the carry flag kept) and MAME's device_reset. The $FFFF of
+  // AF and SP that S. Young's "The Undocumented Z80 Documented" section 2.4
+  // reports is its "Power on defaults": NMOS registers come up as ones
+  // (Devic: "tend to have values FFFF"). Upstream loaded $FFFF at every
+  // reset; here it is the power-up value only.
+  initial begin
+    ACC = 8'hFF; F = 8'hFF; Ap = 8'hFF; Fp = 8'hFF; SP = 16'hFFFF;
+  end
 
   // Help Registers
   reg [15:0]    TmpAddr;        // Temporary address register
@@ -198,6 +256,7 @@ module tv80_core (/*AUTOARG*/
   wire           ExchangeDH;
   wire           ExchangeRp;
   wire           ExchangeAF;
+  wire           XYbit_undoc;    // S32: DD CB d <register form>, see tv80_mcode
   wire           ExchangeRS;
   wire           I_DJNZ;
   wire           I_CPL;
@@ -220,6 +279,27 @@ module tv80_core (/*AUTOARG*/
   reg [15:0]     SP16, SP16_A, SP16_B;
   reg [15:0]     ID16_B;
   reg            Oldnmi_n;
+
+  // S32: MEMPTR, the Z80's internal 16-bit register WZ. Programs cannot
+  // read it, but it leaks: BIT n,(HL) copies its bits 13 and 11 into flag
+  // bits 5 and 3 (BIT n,(IX+d) too, where it holds IX+d). Upstream left
+  // those two flag bits 0 for (HL) and the operand's for (IX+d). The rules
+  // below are the published ones ("MEMPTR, esoteric register of the Zilog
+  // Z80 CPU", 2006) as MAME's Z80 implements them (z80.lst, every "WZ =");
+  // sim/tv80_lockstep runs BIT 3,(HL) after every opcode against MAME.
+  reg [15:0]    WZ;
+  // B as the block-I/O decrement left it, for that group's flags (bus A is
+  // not usable there: the HL step borrows its register address)
+  reg [7:0]     blkB;
+  wire          blk_rep_t2;      // repeating block instruction rewinds PC
+  reg [15:0]    wz_base;
+  reg           wz_dec;
+  wire [15:0]   wz_step = wz_base + {{15{wz_dec}}, 1'b1};
+  wire [8:0]    io_t;            // block I/O: (C+-1 or L) + byte moved
+  wire [7:0]    io_k = IR[0] ? BusB : (IR[3] ? BusB - 8'd1 : BusB + 8'd1);
+  assign        io_t = {1'b0, io_k} + {1'b0, DI_Reg};
+  wire [2:0]    io_bm = blkB[2:0] - 3'd1;
+  wire [2:0]    io_bp = blkB[2:0] + 3'd1;
   
   tv80_mcode #(Mode, Flag_C, Flag_N, Flag_P, Flag_X, Flag_H, Flag_Y, Flag_Z, Flag_S) i_mcode
     (
@@ -274,7 +354,9 @@ module tv80_core (/*AUTOARG*/
      .IMode                (IMode),
      .Halt                 (Halt),
      .NoRead               (no_read),
-     .Write                (write)
+     .Write                (write),
+     .XY_State             (XY_State),
+     .XYbit_undoc          (XYbit_undoc)
      );
 
   tv80_alu #(Mode, Flag_C, Flag_N, Flag_P, Flag_X, Flag_H, Flag_Y, Flag_Z, Flag_S) i_alu
@@ -389,16 +471,12 @@ module tv80_core (/*AUTOARG*/
           mcycles <= `TV80DELAY 3'b000;
           dout <= `TV80DELAY 8'b00000000;
 
-          ACC <= `TV80DELAY 8'hFF;
-          F <= `TV80DELAY 8'hFF;
-          Ap <= `TV80DELAY 8'hFF;
-          Fp <= `TV80DELAY 8'hFF;
+          // ACC, F, Ap, Fp, SP and Alternate: not here (see the
+          // declaration of Alternate)
+          Fmod <= `TV80DELAY 1'b0;
+          Fmod_prev <= `TV80DELAY 1'b0;
           I <= `TV80DELAY 0;
-          `ifdef TV80_REFRESH
           R <= `TV80DELAY 0;
-          `endif
-          SP <= `TV80DELAY 16'hFFFF;
-          Alternate <= `TV80DELAY 1'b0;
 
           Read_To_Reg_r <= `TV80DELAY 5'b00000;
           Arith16_r <= `TV80DELAY 1'b0;
@@ -442,14 +520,14 @@ module tv80_core (/*AUTOARG*/
                   // mcycle == 1 && tstate == 1, 2, || 3
                   if (tstate[2] && wait_n == 1'b1 ) 
                     begin
-                      `ifdef TV80_REFRESH
                       if (Mode < 2 ) 
                         begin
+                          `ifdef TV80_REFRESH
                           A[7:0] <= `TV80DELAY R;
                           A[15:8] <= `TV80DELAY I;
+                          `endif
                           R[6:0] <= `TV80DELAY R[6:0] + 1;
                         end
-                      `endif
                       if (Jump == 1'b0 && Call == 1'b0 && NMICycle == 1'b0 && IntCycle == 1'b0 && ~ (Halt_FF == 1'b1 || Halt == 1'b1) ) 
                         begin
                           PC <= `TV80DELAY PC16;
@@ -469,8 +547,17 @@ module tv80_core (/*AUTOARG*/
                           IR <= `TV80DELAY dinst;
                         end
 
+                      // S32: first opcode byte of a new instruction (a
+                      // flag write of the last one lands on T1 at the
+                      // latest, so Fmod is complete here)
+                      if (Prefix == 2'b00)
+                        begin
+                          Fmod_prev <= `TV80DELAY Fmod;
+                          Fmod <= `TV80DELAY 1'b0;
+                        end
+
                       ISet <= `TV80DELAY 2'b00;
-                      if (Prefix != 2'b00 ) 
+                      if (Prefix != 2'b00 )
                         begin
                           if (Prefix == 2'b11 ) 
                             begin
@@ -640,6 +727,7 @@ module tv80_core (/*AUTOARG*/
                       if (I_CPL == 1'b1 ) 
                         begin
                           // CPL
+                          Fmod <= 1'b1;
                           ACC <= `TV80DELAY ~ ACC;
                           F[Flag_Y] <= `TV80DELAY ~ ACC[5];
                           F[Flag_H] <= `TV80DELAY 1'b1;
@@ -650,19 +738,21 @@ module tv80_core (/*AUTOARG*/
                         begin
                           // CCF
                           F[Flag_C] <= `TV80DELAY ~ F[Flag_C];
-                          F[Flag_Y] <= `TV80DELAY ACC[5];
+                          F[Flag_Y] <= `TV80DELAY ACC[5] | (F[Flag_Y] & ~Fmod_prev);
                           F[Flag_H] <= `TV80DELAY F[Flag_C];
-                          F[Flag_X] <= `TV80DELAY ACC[3];
+                          F[Flag_X] <= `TV80DELAY ACC[3] | (F[Flag_X] & ~Fmod_prev);
                           F[Flag_N] <= `TV80DELAY 1'b0;
+                          Fmod <= 1'b1;
                         end
                       if (I_SCF == 1'b1 ) 
                         begin
                           // SCF
                           F[Flag_C] <= `TV80DELAY 1'b1;
-                          F[Flag_Y] <= `TV80DELAY ACC[5];
+                          F[Flag_Y] <= `TV80DELAY ACC[5] | (F[Flag_Y] & ~Fmod_prev);
                           F[Flag_H] <= `TV80DELAY 1'b0;
-                          F[Flag_X] <= `TV80DELAY ACC[3];
+                          F[Flag_X] <= `TV80DELAY ACC[3] | (F[Flag_X] & ~Fmod_prev);
                           F[Flag_N] <= `TV80DELAY 1'b0;
+                          Fmod <= 1'b1;
                         end
                     end // if (T_Res == 1'b1 )
                   
@@ -746,32 +836,34 @@ module tv80_core (/*AUTOARG*/
 			    F[Flag_Z] <= (I == 0);
 			    F[Flag_S] <= I[7];
 			    F[Flag_H] <= 0;
-			    F[Flag_N] <= 0; 
+			    F[Flag_N] <= 0;
+                            // S32: bits 5 and 3 copy the value, as for
+                            // every load that sets S and Z
+                            F[Flag_Y] <= I[5];
+                            F[Flag_X] <= I[3];
+                            Fmod <= 1'b1;
                           end
                         
                         2'b01 :
                           begin
-                            `ifdef TV80_REFRESH
                             ACC <= `TV80DELAY R;
-                            `else
-                            ACC <= `TV80DELAY 0;
-                            `endif
                             F[Flag_P] <= `TV80DELAY IntE_FF2;
-			    F[Flag_Z] <= (I == 0);
-			    F[Flag_S] <= I[7];
+                            // S32: S and Z describe R. Upstream tested I
+                            // here (copied from the LD A,I arm above).
+			    F[Flag_Z] <= (R == 0);
+			    F[Flag_S] <= R[7];
 			    F[Flag_H] <= 0;
-			    F[Flag_N] <= 0; 
+			    F[Flag_N] <= 0;
+                            F[Flag_Y] <= R[5];
+                            F[Flag_X] <= R[3];
+                            Fmod <= 1'b1;
                           end
                         
                         2'b10 :
                           I <= `TV80DELAY ACC;
 
-                        `ifdef TV80_REFRESH                        
                         default :
                           R <= `TV80DELAY ACC;
-                        `else
-                        default : ;
-                        `endif                        
                       endcase
                     end
                 end // if (tstate == 3 )
@@ -789,13 +881,15 @@ module tv80_core (/*AUTOARG*/
                           F[4] <= `TV80DELAY F_Out[4];
                         end
                     end 
-                  else 
+                  else
                     begin
                       F[7:1] <= `TV80DELAY F_Out[7:1];
-                      if (PreserveC_r == 1'b0 ) 
+                      if (PreserveC_r == 1'b0 )
                         begin
                           F[Flag_C] <= `TV80DELAY F_Out[0];
                         end
+                      if (ALU_Op_r != 4'b1010 && ALU_Op_r != 4'b1011)
+                        Fmod <= 1'b1;
                     end
                 end // if ((I_DJNZ == 1'b0 && Save_ALU_r == 1'b1) || ALU_Op_r == 4'b1001 )
               
@@ -813,6 +907,10 @@ module tv80_core (/*AUTOARG*/
                     end
                   F[Flag_S] <= `TV80DELAY DI_Reg[7];
                   F[Flag_P] <= `TV80DELAY ~ (^DI_Reg[7:0]);
+                  // S32: bits 5 and 3 copy the byte read
+                  F[Flag_Y] <= `TV80DELAY DI_Reg[5];
+                  F[Flag_X] <= `TV80DELAY DI_Reg[3];
+                  Fmod <= 1'b1;
                 end // if (T_Res == 1'b1 && I_INRC == 1'b1 )
               
 
@@ -858,9 +956,70 @@ module tv80_core (/*AUTOARG*/
                 begin
                   F[Flag_P] <= `TV80DELAY IncDecZ;
                 end
+              if (tstate[1] && (I_BC == 1'b1 || I_BT == 1'b1))
+                Fmod <= 1'b1;
+
+              // S32: an interrupt (either kind) accepted straight after
+              // LD A,I or LD A,R leaves P/V clear, although the load had
+              // just copied IFF2 = 1 into it. This is the NMOS Z80's known
+              // fault, and the board's part is NMOS (Zilog Z0840008PSC at
+              // IC17, docs/pld-and-schematic-findings.md); MAME z80.lst
+              // HAS_LDAIR_QUIRK. IR/ISet still hold the load in T1 of the
+              // acknowledge cycle.
+              if (mcycle[0] && tstate[1] && (IntCycle == 1'b1 || NMICycle == 1'b1)
+                  && ISet == 2'b10 && (IR == 8'h57 || IR == 8'h5F))
+                F[Flag_P] <= `TV80DELAY 1'b0;
+
+              // S32: BIT n,(HL) and BIT n,(IX+d): flag bits 5 and 3 are
+              // MEMPTR's bits 13 and 11 (see WZ). The ALU has just given
+              // them the operand's (register form) or 0.
+              if (ALU_Op_r == 4'b1001 && (IR[2:0] == 3'b110 || XY_State != 2'b00))
+                begin
+                  F[Flag_Y] <= `TV80DELAY WZ[13];
+                  F[Flag_X] <= `TV80DELAY WZ[11];
+                end
+
+              // S32: block I/O flags (INI/IND/OUTI/OUTD and the repeating
+              // four). Upstream left the flags of the DEC B it does through
+              // the ALU: S, Z and bits 5/3 are right, the rest is not. With
+              // t = byte moved + ((C+1) or (C-1) for IN, L after its step
+              // for OUT): C = H = carry out of t, N = bit 7 of the byte,
+              // P = parity of ((t & 7) xor B). MAME z80.lst ini/ind/outi/
+              // outd, from the same published tests.
+              if (T_Res == 1'b1 && I_BTR == 1'b1)
+                begin
+                  F[Flag_C] <= `TV80DELAY io_t[8];
+                  F[Flag_H] <= `TV80DELAY io_t[8];
+                  F[Flag_N] <= `TV80DELAY DI_Reg[7];
+                  F[Flag_P] <= `TV80DELAY ~ (^{blkB, io_t[2:0]});
+                end
+
+              // S32: a block instruction that repeats. While it rewinds PC
+              // by two, flag bits 5 and 3 take bits 13 and 11 of the
+              // instruction's own address, and the I/O four also rework H
+              // and P from B and the byte moved (MAME z80.lst ldir/cpir/
+              // inir/otir, z80.cpp block_io_interrupted_flags). A program
+              // only sees this from an interrupt taken between two rounds.
+              if (blk_rep_t2 == 1'b1)
+                begin
+                  F[Flag_Y] <= `TV80DELAY PC16[13];
+                  F[Flag_X] <= `TV80DELAY PC16[11];
+                  if (IR[1] == 1'b1)
+                    begin
+                      if (F[Flag_C] == 1'b1)
+                        begin
+                          F[Flag_H] <= `TV80DELAY DI_Reg[7] ? (blkB[3:0] == 4'h0)
+                                                            : (blkB[3:0] == 4'hF);
+                          F[Flag_P] <= `TV80DELAY F[Flag_P] ^
+                                       (DI_Reg[7] ? (^io_bm) : (^io_bp));
+                        end
+                      else
+                        F[Flag_P] <= `TV80DELAY F[Flag_P] ^ (^blkB[2:0]);
+                    end
+                end
 
               if ((tstate[1] && Save_ALU_r == 1'b0 && Auto_Wait_t1 == 1'b0) ||
-                  (Save_ALU_r == 1'b1 && ALU_Op_r != 4'b0111) ) 
+                  (Save_ALU_r == 1'b1 && ALU_Op_r != 4'b0111) )
                 begin
                   case (Read_To_Reg_r)
                     5'b10111 :
@@ -875,11 +1034,146 @@ module tv80_core (/*AUTOARG*/
                       F <= `TV80DELAY Save_Mux;
                     default : ;
                   endcase
+                  // S32: the undocumented DD CB register forms store the
+                  // result in memory as well as in the register
+                  if (XYbit_undoc == 1'b1)
+                    dout <= `TV80DELAY ALU_Q;
                 end // if ((tstate == 1 && Save_ALU_r == 1'b0 && Auto_Wait_t1 == 1'b0) ||...              
             end // if (ClkEn == 1'b1 )         
         end // else: !if(reset_n == 1'b0 )
     end
   
+
+  //-------------------------------------------------------------------------
+  //
+  // S32: MEMPTR (WZ) and the block-I/O copy of B. See the declarations.
+  //
+  //-------------------------------------------------------------------------
+  // ED Bx with x = 0-3: M4 exists only when the instruction repeats, and
+  // its T2 is where PC goes back by two (BTR_r)
+  assign blk_rep_t2 = (ISet == 2'b10) && (IR[7:4] == 4'b1011) && (IR[2] == 1'b0)
+                      && mcycle[3] && tstate[2] && wait_n;
+
+  always @(/*AUTOSENSE*/A or IR or ISet or PC or WZ or mcycle)
+    begin
+      // one +-1 adder for all the "address + 1" rules
+      wz_base = A;
+      wz_dec  = 1'b0;
+      if (ISet == 2'b10 && IR[7:5] == 3'b101 && IR[2] == 1'b0)
+        begin
+          if (IR[1:0] == 2'b01)
+            begin
+              // CPI/CPD/CPIR/CPDR step MEMPTR itself
+              wz_base = WZ;
+              wz_dec  = IR[3];
+            end
+          else if (IR[1] == 1'b1)
+            // INI/OUTI: BC + 1, IND/OUTD: BC - 1 (BC is on the address bus)
+            wz_dec = IR[3];
+          if (mcycle[3])
+            begin
+              // repeat: the instruction's address + 1 = PC - 1 here
+              wz_base = PC;
+              wz_dec  = 1'b1;
+            end
+        end
+    end
+
+  always @ (posedge clk or negedge reset_n)
+    begin
+      if (reset_n == 1'b0 )
+        begin
+          WZ   <= `TV80DELAY 16'h0000;
+          blkB <= `TV80DELAY 8'h00;
+        end
+      else if (ClkEn == 1'b1 )
+        begin
+          if (Save_ALU_r == 1'b1 && Read_To_Reg_r == 5'b10000)
+            blkB <= `TV80DELAY ALU_Q;
+
+          // the temporary address register is MEMPTR for JP, CALL, RET,
+          // RST and the interrupt entries, and for every (nn) operand
+          if (tstate[3])
+            begin
+              if (LDZ == 1'b1) WZ[7:0]  <= `TV80DELAY DI_Reg;
+              if (LDW == 1'b1) WZ[15:8] <= `TV80DELAY DI_Reg;
+              // (IX+d) / (IY+d): the effective address
+              if (mcycle[5]) WZ <= `TV80DELAY SP16;
+              // JP cc,nn takes nn whether or not it jumps
+              if (ISet == 2'b00 && IR[7:6] == 2'b11 && IR[2:0] == 3'b010 && mcycle[2])
+                WZ[15:8] <= `TV80DELAY DI_Reg;
+              // ADD HL/IX/IY,ss and ADC/SBC HL,ss: the old HL + 1. In T3
+              // of M2 register port A reads the pair (not yet written) and
+              // ID16 is that + 1.
+              if (mcycle[1] &&
+                  ((ISet == 2'b00 && IR[7:6] == 2'b00 && IR[3:0] == 4'b1001) ||
+                   (ISet == 2'b10 && IR[7:6] == 2'b01 && IR[2:0] == 3'b010)))
+                WZ <= `TV80DELAY ID16;
+            end
+          if (T_Res == 1'b1 && Jump == 1'b1)
+            WZ <= `TV80DELAY { DI_Reg, TmpAddr[7:0] };
+          // an interrupt entry leaves the handler's address there (MAME
+          // z80.lst take_interrupt / take_nmi, "WZ = PC"): mode 1 through
+          // RstP and mode 2 through Jump above, the NMI here
+          if (T_Res == 1'b1 && last_mcycle && NMICycle == 1'b1)
+            WZ <= `TV80DELAY 16'h0066;
+          if (tstate[2] && wait_n == 1'b1 && ~mcycle[0])
+            begin
+              // JR, DJNZ taken: the target
+              if (JumpE == 1'b1) WZ <= `TV80DELAY PC16;
+              if (RstP == 1'b1)  WZ <= `TV80DELAY { 10'h0, IR[5:3], 3'h0 };
+
+              if (ISet == 2'b00)
+                begin
+                  // LD A,(nn) / LD A,(BC) / LD A,(DE): address + 1
+                  if ((IR == 8'h3A && mcycle[3]) ||
+                      ((IR == 8'h0A || IR == 8'h1A) && mcycle[1]))
+                    WZ <= `TV80DELAY wz_step;
+                  // LD (nn),A / LD (BC),A / LD (DE),A: A above, low + 1 below
+                  if ((IR == 8'h32 && mcycle[3]) ||
+                      ((IR == 8'h02 || IR == 8'h12) && mcycle[1]))
+                    WZ <= `TV80DELAY { ACC, wz_step[7:0] };
+                  // LD HL,(nn) / LD (nn),HL: nn + 1, the second address
+                  if ((IR == 8'h2A || IR == 8'h22) && mcycle[4])
+                    WZ <= `TV80DELAY A;
+                  // IN A,(n): {A,n} + 1.  OUT (n),A: A above, n + 1 below
+                  if (IR == 8'hDB && mcycle[2])
+                    WZ <= `TV80DELAY wz_step;
+                  if (IR == 8'hD3 && mcycle[2])
+                    WZ <= `TV80DELAY { ACC, wz_step[7:0] };
+                  // EX (SP),HL: the word taken off the stack (the low
+                  // byte came in through LDZ above; the high byte was
+                  // read in M3)
+                  if (IR == 8'hE3 && mcycle[3]) WZ[15:8] <= `TV80DELAY DI_Reg;
+                end
+              if (ISet == 2'b10)
+                begin
+                  // LD dd,(nn) / LD (nn),dd: nn + 1
+                  if (IR[7:6] == 2'b01 && IR[2:0] == 3'b011 && mcycle[4])
+                    WZ <= `TV80DELAY A;
+                  // RRD / RLD: HL + 1 (HL is on the address bus from M2,
+                  // the read, through M4, the write).
+                  // IN r,(C) / OUT (C),r: BC + 1, the port address + 1
+                  if (((IR == 8'h67 || IR == 8'h6F) && mcycle[2]) ||
+                      (IR[7:6] == 2'b01 && IR[2:1] == 2'b00 && mcycle[1]))
+                    WZ <= `TV80DELAY wz_step;
+                  if (IR[7:5] == 3'b101 && IR[2] == 1'b0)
+                    begin
+                      // CPI/CPD: +-1.  INI/IND: BC +- 1 with B before its
+                      // decrement (the I/O cycle is M2).  OUTI/OUTD: with B
+                      // after it (the I/O cycle is M3).
+                      if ((IR[1:0] == 2'b01 && mcycle[2]) ||
+                          (IR[1:0] == 2'b10 && mcycle[1]) ||
+                          (IR[1:0] == 2'b11 && mcycle[2]))
+                        WZ <= `TV80DELAY wz_step;
+                      // LDIR/LDDR/CPIR/CPDR going round again
+                      if (IR[4] == 1'b1 && IR[1] == 1'b0 && mcycle[3])
+                        WZ <= `TV80DELAY wz_step;
+                    end
+                end
+            end
+        end
+    end
 
   //-------------------------------------------------------------------------
   //
@@ -945,6 +1239,12 @@ module tv80_core (/*AUTOARG*/
         RegAddrA = { Alternate, IncDec_16[1:0] };
       else if ((tstate[2] || (tstate[3] && mcycle[0] && IncDec_16[2] == 1'b1)) && IncDec_16[1:0] == 2'b10)
         RegAddrA = { XY_State[1], 2'b11 };
+      // S32: INC/DEC BC or DE behind a DD/FD prefix (DD 03/0B/13/1B). The
+      // prefix does nothing to these, but upstream fell through to the
+      // bus-A register address here, which is BC by default: DD 13 and
+      // DD 1B stepped BC and left DE alone.
+      else if ((tstate[2] || (tstate[3] && mcycle[0])) && IncDec_16[2] == 1'b1 && IncDec_16[1] == 1'b0)
+        RegAddrA = { Alternate, IncDec_16[1:0] };
       else if (ExchangeDH == 1'b1 && tstate[3])
         RegAddrA = { Alternate, 2'b10 };
       else if (ExchangeDH == 1'b1 && tstate[4])
@@ -1082,6 +1382,10 @@ module tv80_core (/*AUTOARG*/
               BusB <= `TV80DELAY PC[15:8];
             4'b1110 :
               BusB <= `TV80DELAY 8'b00000000;
+            // S32: the low byte EX (SP),HL holds in the temporary address
+            // register, on its way into L (tv80_mcode, EX (SP),HL)
+            4'b1111 :
+              BusB <= `TV80DELAY TmpAddr[7:0];
             default :
               BusB <= `TV80DELAY 8'h0;
           endcase
@@ -1111,6 +1415,14 @@ module tv80_core (/*AUTOARG*/
             default :
               BusA <= `TV80DELAY  8'h0;
           endcase
+
+          // S32: the undocumented DD CB register forms operate on the
+          // memory byte, whatever register the opcode names
+          if (XYbit_undoc == 1'b1)
+            begin
+              BusA <= `TV80DELAY DI_Reg;
+              BusB <= `TV80DELAY DI_Reg;
+            end
         end
     end
 
@@ -1386,7 +1698,10 @@ module tv80_core (/*AUTOARG*/
   always @(/*AUTOSENSE*/IntCycle or NMICycle or mcycle)
     begin
       Auto_Wait = 1'b0;
-      if (IntCycle == 1'b1 || NMICycle == 1'b1 ) 
+      // S32: only the maskable interrupt's acknowledge cycle carries the
+      // two automatic wait states. Upstream also gave them to the NMI's
+      // M1, which is a plain 5-clock fetch on the chip.
+      if (IntCycle == 1'b1 ) 
         begin
           if (mcycle[0] ) 
             begin

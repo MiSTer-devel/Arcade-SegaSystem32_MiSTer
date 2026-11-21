@@ -106,10 +106,18 @@ module s32_dsp7725 (
             if (ld_addr[13] && !ld_addr[0])           ld_hold[7:0]  <= ld_data;
         end
 
-    // data RAM: one port; read at ph1 (DP) and ph2 (DP | $40), written at ph3
+    // data RAM: one port; read at ph1 (DP) and ph2 (DP | $40), written on
+    // the edge after ph3. The write goes to the DP the instruction started
+    // with (dram_wa): an OP that stores to RAM and steps or flips DP in its
+    // DPL/DPH fields stores first (MAME exec_op: exec_ld writes at m_dp,
+    // then the DP modify), and by the write's edge dp is already the new
+    // one. Air Rescue's d7725.01 has no such word, which is how the write
+    // went to the new DP here until 2026-11-16 (sim/s32_dsp7725 batch).
     logic        dram_we;
     logic [15:0] dram_wd;
-    wire  [7:0]  dram_a = (ph == 3'd2) ? (dp | 8'h40) : dp;
+    logic [7:0]  dram_wa;
+    wire  [7:0]  dram_a = dram_we ? dram_wa
+                        : (ph == 3'd2) ? (dp | 8'h40) : dp;
     always_ff @(posedge clk) begin
         if (dram_we) dram[dram_a] <= dram_wd;
         if (ph == 3'd1 || ph == 3'd2) dram_q <= dram[dram_a];
@@ -341,7 +349,7 @@ module s32_dsp7725 (
                         4'd12: begin nl = idb; nk = ram_k; end
                         4'd13: nl = idb;
                         4'd14: ntrb = idb;
-                        4'd15: begin dram_we <= 1'b1; dram_wd <= idb; end
+                        4'd15: begin dram_we <= 1'b1; dram_wd <= idb; dram_wa <= dp; end
                         default: ;
                     endcase
                 end

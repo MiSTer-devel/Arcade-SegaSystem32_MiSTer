@@ -98,15 +98,26 @@ module s32_sound (
     // Z80 T-states) is the whole modelled cost: the 315-5385's own
     // overhead is unknown and taken as zero, so this is a lower bound.
     //   Under sound reset (CNT bit 2 low, rst high) a Z80 drives no
-    // /BUSAK, but it also floats its buses; whether the 315-5385 then
-    // waits forever is not known, so the grant is given at once, as
-    // before this change (no hang). The RAM itself stays the dual-port
-    // M10K below: the handshake supplies the timing, the RAM block is an
-    // implementation detail (the Z80 is stopped whenever the V60 port is
-    // live, so the two ports are never used at once outside reset).
-    assign shm_gnt = !busak_n || rst;
+    // /BUSAK, and the 315-5385 goes on waiting for it: "If this range of
+    // memory is accessed when the Z80 is reset, the V60 will hang. A reset
+    // is necessary to resume operation" (s32tech, V60 memory map, note 2,
+    // from a board). So there is no grant under reset and the V60's cycle
+    // never ends, as on the board. Until 2026-11-16 the grant was given at
+    // once here (MAME has no handshake at all), under a comment that said
+    // the board's behaviour was not known. No game in the library touches
+    // the shared RAM with the Z80 in reset (tools/mame/
+    // s32_shmreset_census.lua, OPEN-QUESTIONS Q74); the project's own
+    // pt_* test ROMs did, and now release the Z80 first.
+    //   The RAM itself stays the dual-port M10K below: the handshake
+    // supplies the timing, the RAM block is an implementation detail (the
+    // Z80 is stopped whenever the V60 port is live, so the two ports are
+    // never used at once).
+    assign shm_gnt = !busak_n;
 
-    // cen paces the Z80 (8.054 MHz from s32_sys)
+    // cen paces the Z80 (8.054 MHz from s32_sys). /NMI is the board's power
+    // monitor (s32tech, IC13 p16: "V60 NMI and Z80 NMI", "Triggered when the
+    // power supply drops below a certain threshold"); there is no arcade
+    // supply to watch here, so it stays high, as the V60's does (v60.sv).
     tv80s u_z80 (
         .reset_n(!rst), .clk(clk), .cen_in(cen),
         .wait_n(1'b1), .int_n(int_n), .nmi_n(1'b1), .busrq_n(!shm_req),

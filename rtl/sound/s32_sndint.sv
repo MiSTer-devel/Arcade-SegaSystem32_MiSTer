@@ -7,9 +7,28 @@
 // pulse; the main CPU touched $D0000C-F). Control registers (Z80 OUT
 // 0xD0-0xD3, mirrored to 0xDF): [0..2] = source select per vector,
 // [3] = mask (1 disables). OUT 0xC0-0xCF: odd offsets ACK
-// (irq_input &= data), offsets with bit 2 set pulse the V60 interrupt
-// (the 315-5385's Z80-comm source). Z80 interrupt vector byte = 2 * n
+// (irq_input &= data), offsets C8-CF pulse the V60 interrupt (the
+// 315-5385's Z80-comm source). Z80 interrupt vector byte = 2 * n
 // for the lowest pending unmasked vector n.
+//
+// The V60 trigger ports (2026-11-16, OPEN-QUESTIONS Q73). s32tech has them
+// at C8-CF in three places ("the V60-side interrupt trigger register at $C8
+// is mirrored at $C9-$CF"; "when the Z80 writes to any port within $C8 to
+// $CF, a type 2 interrupt is triggered on the V60 side"; and its example,
+// port $CF acknowledges and triggers at once), from tests on a board. Its
+// table of interrupt sources has "Z80 port write to $C0-$C8" for the same
+// event, which fits neither those three statements nor MAME. MAME
+// tests bit 2 of the port (C4-C7 and CC-CF). The two agree on CC-CF and
+// differ on C4-C7 and C8-CB. Where the notes and MAME disagree the notes
+// win (AGENTS.md rule 1), so this follows s32tech; it followed MAME until
+// this date. No sound program in the library writes any port from C2 to
+// CF (the Q70 port census, and no OUT to them in any program ROM), so no
+// game can tell.
+//
+// The vector byte is 2 * n. s32tech lists $00/$01/$02 for the three
+// sources, which are vector numbers: Slip Stream's sound program, the one
+// mode 2 program that takes interrupts, has its three table words at
+// offsets 0, 2 and 4 of the page I points at ($1F00: $0158, $0190, $0190).
 
 module s32_sndint (
     input  logic       clk,
@@ -75,8 +94,8 @@ module s32_sndint (
             if (lo_we) begin
                 if (lo_off[0])
                     pend <= pend & lo_data[2:0];       // ack
-                if (lo_off[2])
-                    v60_irq_pulse <= 1'b1;             // signal the V60
+                if (lo_off[3])
+                    v60_irq_pulse <= 1'b1;             // signal the V60 (C8-CF)
             end
             if (hi_we)
                 ctl[hi_off] <= hi_data;

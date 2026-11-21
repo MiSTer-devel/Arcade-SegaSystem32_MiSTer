@@ -30,9 +30,10 @@ module tv80_mcode
   Arith16, Set_Addr_To, IORQ, Jump, JumpE, JumpXY, Call, RstP, LDZ, 
   LDW, LDSPHL, Special_LD, ExchangeDH, ExchangeRp, ExchangeAF, 
   ExchangeRS, I_DJNZ, I_CPL, I_CCF, I_SCF, I_RETN, I_BT, I_BC, I_BTR, 
-  I_RLD, I_RRD, I_INRC, SetDI, SetEI, IMode, Halt, NoRead, Write, 
+  I_RLD, I_RRD, I_INRC, SetDI, SetEI, IMode, Halt, NoRead, Write,
+  XYbit_undoc,
   // Inputs
-  IR, ISet, MCycle, F, NMICycle, IntCycle
+  IR, ISet, MCycle, F, NMICycle, IntCycle, XY_State
   );
   
   parameter             Mode   = 0;
@@ -51,6 +52,11 @@ module tv80_mcode
   input [7:0]           F                       ;
   input                 NMICycle                ;
   input                 IntCycle                ;
+  // S32: DD/FD state, so the CB table can tell "RLC r" from the
+  // undocumented "RLC (IX+d) -> r" (DD CB d 00-05/07 and the like).
+  input [1:0]           XY_State                ;
+  output                XYbit_undoc             ;
+  reg                   XYbit_undoc             ;
   output [2:0]          MCycles                 ;
   output [2:0]          TStates                 ;
   output [1:0]          Prefix                  ; // None,BC,ED,DD/FD
@@ -200,8 +206,9 @@ module tv80_mcode
   reg [1:0] DPAIR;
   
   always @ (/*AUTOSENSE*/F or IR or ISet or IntCycle or MCycle
-            or NMICycle)
+            or NMICycle or XY_State)
     begin
+      XYbit_undoc = 1'b0;
       DDD = IR[5:3];
       SSS = IR[2:0];
       DPAIR = IR[5:4];
@@ -800,36 +807,56 @@ module tv80_mcode
                   if (Mode != 3 ) 
                     begin
                       // EX (SP),HL
+                      // S32: the Z80 reads both bytes first and then writes
+                      // them back high byte first: read (SP) 3 clocks, read
+                      // (SP+1) 4, write (SP+1) 3, write (SP) 5 (Zilog UM0080
+                      // EX (SP),HL: M cycles 4,3,4,3,5; MAME z80.lst ex_sp).
+                      // Upstream went read low, write low, read high, write
+                      // high. The low byte waits in the temporary address
+                      // register (which is where the chip keeps it too) and
+                      // goes into L through bus B after the last write.
                       MCycles = 3'b101;
                       case (1'b1) // MCycle
                         MCycle[0] :
-                          Set_Addr_To = aSP;
+                          begin
+                            Set_Addr_To = aSP;
+                            // the L load of M5 lands in T1 of the NEXT
+                            // opcode fetch, while this opcode is still in
+                            // IR and decoded as its M1: take it from bus B
+                            ExchangeRp = 1'b1;
+                          end
                         MCycle[1] :
                           begin
-                            Read_To_Reg = 1'b1;
-                            Set_BusA_To = 4'b0101;
-                            Set_BusB_To = 4'b0101;
+                            // read (SP) -> Z
+                            LDZ = 1'b1;
+                            IncDec_16 = 4'b0111;
                             Set_Addr_To = aSP;
                           end
                         MCycle[2] :
                           begin
-                            IncDec_16 = 4'b0111;
-                            Set_Addr_To = aSP;
+                            // read (SP+1) -> H, old H onto bus B
                             TStates = 3'b100;
-                            Write = 1'b1;
-                          end
-                        MCycle[3] :
-                          begin
                             Read_To_Reg = 1'b1;
                             Set_BusA_To = 4'b0100;
                             Set_BusB_To = 4'b0100;
                             Set_Addr_To = aSP;
                           end
+                        MCycle[3] :
+                          begin
+                            // write old H to (SP+1); old L onto bus B
+                            Write = 1'b1;
+                            IncDec_16 = 4'b1111;
+                            Set_Addr_To = aSP;
+                            Set_BusB_To = 4'b0101;
+                          end
                         MCycle[4] :
                           begin
-                            IncDec_16 = 4'b1111;
+                            // write old L to (SP); Z -> L
                             TStates = 3'b101;
                             Write = 1'b1;
+                            Set_BusB_To = 4'b1111;
+                            Read_To_Reg = 1'b1;
+                            Set_BusA_To = 4'b0101;
                           end
                         
                         default :;
@@ -1017,9 +1044,16 @@ module tv80_mcode
                             Set_BusB_To = 4'b1101;
                           end
                         
+                        // S32: the two stack writes are ordinary 3-clock
+                        // memory writes. Upstream gave them 4 clocks each
+                        // (and the NMI's M1 two wait states it does not
+                        // have, see Auto_Wait in tv80_core), so an NMI took
+                        // 15 clocks and a mode 2 interrupt 21. Zilog's
+                        // figures are 11 and 19 (UM0080, interrupt
+                        // response); MAME z80.lst take_nmi/take_interrupt
+                        // count the same.
                         MCycle[1] :
                           begin
-                            TStates = 3'b100;
                             Write = 1'b1;
                             IncDec_16 = 4'b1111;
                             Set_Addr_To = aSP;
@@ -1028,7 +1062,6 @@ module tv80_mcode
                         
                         MCycle[2] :
                           begin
-                            TStates = 3'b100;
                             Write = 1'b1;
                           end
                         
@@ -1050,9 +1083,16 @@ module tv80_mcode
                             Set_BusB_To = 4'b1101;
                           end
                         
+                        // S32: the two stack writes are ordinary 3-clock
+                        // memory writes. Upstream gave them 4 clocks each
+                        // (and the NMI's M1 two wait states it does not
+                        // have, see Auto_Wait in tv80_core), so an NMI took
+                        // 15 clocks and a mode 2 interrupt 21. Zilog's
+                        // figures are 11 and 19 (UM0080, interrupt
+                        // response); MAME z80.lst take_nmi/take_interrupt
+                        // count the same.
                         MCycle[1] :
                           begin
-                            TStates = 3'b100;
                             Write = 1'b1;
                             IncDec_16 = 4'b1111;
                             Set_Addr_To = aSP;
@@ -1061,7 +1101,6 @@ module tv80_mcode
                         
                         MCycle[2] :
                           begin
-                            TStates = 3'b100;
                             Write = 1'b1;
                           end
                         
@@ -1789,11 +1828,43 @@ module tv80_mcode
                   // SRA r
                   // SRL r
                   // SLL r (Undocumented) / SWAP r
-                  if (MCycle[0] ) begin
-                    ALU_Op = 4'b1000;
-                    Read_To_Reg = 1'b1;
-                    Save_ALU = 1'b1;
-                  end
+                  if (XY_State == 2'b00)
+                    begin
+                      if (MCycle[0] ) begin
+                        ALU_Op = 4'b1000;
+                        Read_To_Reg = 1'b1;
+                        Save_ALU = 1'b1;
+                      end
+                    end
+                  else
+                    begin
+                      // S32: DD CB d xx / FD CB d xx with a register in the
+                      // low three bits (undocumented). The Z80 does the
+                      // (IX+d) operation, writes the result to memory AND
+                      // copies it into that register; 23 clocks like the
+                      // documented (IX+d) form. Upstream tv80 decoded these
+                      // as one-cycle register operations, and since the
+                      // DD CB sequencer has already left M1 by the time the
+                      // opcode is in IR, the core never found its last
+                      // machine cycle and never fetched again.
+                      MCycles = 3'b011;
+                      XYbit_undoc = 1'b1;
+                      case (1'b1) // MCycle
+                        MCycle[0], MCycle[6] :
+                          Set_Addr_To = aXY;
+                        MCycle[1] :
+                          begin
+                            ALU_Op = 4'b1000;
+                            Read_To_Reg = 1'b1;
+                            Save_ALU = 1'b1;
+                            Set_Addr_To = aXY;
+                            TStates = 3'b100;
+                          end
+                        MCycle[2] :
+                          Write = 1'b1;
+                        default :;
+                      endcase // case(MCycle)
+                    end
                 end // case: 8'b00000000,8'b00000001,8'b00000010,8'b00000011,8'b00000100,8'b00000101,8'b00000111,...
               
               8'b00zzz110  :
@@ -1835,10 +1906,31 @@ module tv80_mcode
                   8'b01111000,8'b01111001,8'b01111010,8'b01111011,8'b01111100,8'b01111101,8'b01111111 :
                     begin
                       // BIT b,r
-                      if (MCycle[0] )
+                      if (XY_State == 2'b00)
                         begin
-                          Set_BusB_To[2:0] = IR[2:0];
-                          ALU_Op = 4'b1001;
+                          if (MCycle[0] )
+                            begin
+                              Set_BusB_To[2:0] = IR[2:0];
+                              ALU_Op = 4'b1001;
+                            end
+                        end
+                      else
+                        begin
+                          // S32: DD CB d 40-7F with a register in the low
+                          // three bits (undocumented) is BIT b,(IX+d): the
+                          // same 20 clocks, nothing stored.
+                          MCycles = 3'b010;
+                          XYbit_undoc = 1'b1;
+                          case (1'b1) // MCycle
+                            MCycle[0], MCycle[6] :
+                              Set_Addr_To = aXY;
+                            MCycle[1] :
+                              begin
+                                ALU_Op = 4'b1001;
+                                TStates = 3'b100;
+                              end
+                            default :;
+                          endcase // case(MCycle)
                         end
                     end // case: 8'b01000000,8'b01000001,8'b01000010,8'b01000011,8'b01000100,8'b01000101,8'b01000111,...
               
@@ -1869,12 +1961,44 @@ module tv80_mcode
                   8'b11111000,8'b11111001,8'b11111010,8'b11111011,8'b11111100,8'b11111101,8'b11111111 :
                     begin
                       // SET b,r
-                      if (MCycle[0] ) 
+                      if (XY_State == 2'b00)
                         begin
-                          ALU_Op = 4'b1010;
-                          Read_To_Reg = 1'b1;
-                          Save_ALU = 1'b1;
+                          if (MCycle[0] )
+                            begin
+                              ALU_Op = 4'b1010;
+                              Read_To_Reg = 1'b1;
+                              Save_ALU = 1'b1;
+                            end
                         end
+                  else
+                    begin
+                      // S32: DD CB d xx / FD CB d xx with a register in the
+                      // low three bits (undocumented). The Z80 does the
+                      // (IX+d) operation, writes the result to memory AND
+                      // copies it into that register; 23 clocks like the
+                      // documented (IX+d) form. Upstream tv80 decoded these
+                      // as one-cycle register operations, and since the
+                      // DD CB sequencer has already left M1 by the time the
+                      // opcode is in IR, the core never found its last
+                      // machine cycle and never fetched again.
+                      MCycles = 3'b011;
+                      XYbit_undoc = 1'b1;
+                      case (1'b1) // MCycle
+                        MCycle[0], MCycle[6] :
+                          Set_Addr_To = aXY;
+                        MCycle[1] :
+                          begin
+                            ALU_Op = 4'b1010;
+                            Read_To_Reg = 1'b1;
+                            Save_ALU = 1'b1;
+                            Set_Addr_To = aXY;
+                            TStates = 3'b100;
+                          end
+                        MCycle[2] :
+                          Write = 1'b1;
+                        default :;
+                      endcase // case(MCycle)
+                    end
                     end // case: 8'b11000000,8'b11000001,8'b11000010,8'b11000011,8'b11000100,8'b11000101,8'b11000111,...
               
               8'b11000110,8'b11001110,8'b11010110,8'b11011110,8'b11100110,8'b11101110,8'b11110110,8'b11111110  :
@@ -1908,12 +2032,44 @@ module tv80_mcode
                   8'b10111000,8'b10111001,8'b10111010,8'b10111011,8'b10111100,8'b10111101,8'b10111111 :
                     begin
                       // RES b,r
-                      if (MCycle[0] ) 
+                      if (XY_State == 2'b00)
                         begin
-                          ALU_Op = 4'b1011;
-                          Read_To_Reg = 1'b1;
-                          Save_ALU = 1'b1;
+                          if (MCycle[0] )
+                            begin
+                              ALU_Op = 4'b1011;
+                              Read_To_Reg = 1'b1;
+                              Save_ALU = 1'b1;
+                            end
                         end
+                  else
+                    begin
+                      // S32: DD CB d xx / FD CB d xx with a register in the
+                      // low three bits (undocumented). The Z80 does the
+                      // (IX+d) operation, writes the result to memory AND
+                      // copies it into that register; 23 clocks like the
+                      // documented (IX+d) form. Upstream tv80 decoded these
+                      // as one-cycle register operations, and since the
+                      // DD CB sequencer has already left M1 by the time the
+                      // opcode is in IR, the core never found its last
+                      // machine cycle and never fetched again.
+                      MCycles = 3'b011;
+                      XYbit_undoc = 1'b1;
+                      case (1'b1) // MCycle
+                        MCycle[0], MCycle[6] :
+                          Set_Addr_To = aXY;
+                        MCycle[1] :
+                          begin
+                            ALU_Op = 4'b1011;
+                            Read_To_Reg = 1'b1;
+                            Save_ALU = 1'b1;
+                            Set_Addr_To = aXY;
+                            TStates = 3'b100;
+                          end
+                        MCycle[2] :
+                          Write = 1'b1;
+                        default :;
+                      endcase // case(MCycle)
+                    end
                     end // case: 8'b10000000,8'b10000001,8'b10000010,8'b10000011,8'b10000100,8'b10000101,8'b10000111,...
               
               8'b10000110,8'b10001110,8'b10010110,8'b10011110,8'b10100110,8'b10101110,8'b10110110,8'b10111110  :
@@ -2242,7 +2398,10 @@ module tv80_mcode
                 // IM 1
                 IMode = 2'b01;
               
-              8'b01011110,8'b01110111  :
+              // S32: upstream had 8'b01110111 (ED 77) here, a slip for
+              // 8'b01111110. ED 7E is IM 2's undocumented twin; ED 77 is
+              // a two-byte NOP and must leave the mode alone.
+              8'b01011110,8'b01111110  :
                 // IM 2
                 IMode = 2'b10;
               
@@ -2340,16 +2499,20 @@ module tv80_mcode
               8'b01101111  :
                 begin
                   // RLD
+                  // S32: read (HL) in M2 (3 clocks), then the 4 internal
+                  // clocks, then the write (Zilog UM0080 RLD/RRD: M cycles
+                  // 4,4,3,4,3; MAME z80.lst rld/rrd). Upstream spent the 3
+                  // clocks first and read (HL) in the 4-clock cycle.
                   MCycles = 3'b100;
                   case (1'b1) // MCycle
+                    MCycle[0] :
+                      Set_Addr_To = aXY;
                     MCycle[1] :
-                      begin
-                        NoRead = 1'b1;
-                        Set_Addr_To = aXY;
-                      end
-                    
+                      Set_Addr_To = aXY;
+
                     MCycle[2] :
                       begin
+                        NoRead = 1'b1;
                         Read_To_Reg = 1'b1;
                         Set_BusB_To[2:0] = 3'b110;
                         Set_BusA_To[2:0] = 3'b111;
@@ -2372,12 +2535,17 @@ module tv80_mcode
               8'b01100111  :
                 begin
                   // RRD
+                  // S32: as RLD above. Upstream's M2 here was not even
+                  // marked NoRead, so it read the byte after the opcode.
                   MCycles = 3'b100;
                   case (1'b1) // MCycle
+                    MCycle[0] :
+                      Set_Addr_To = aXY;
                     MCycle[1] :
                       Set_Addr_To = aXY;
                     MCycle[2] :
                       begin
+                        NoRead = 1'b1;
                         Read_To_Reg = 1'b1;
                         Set_BusB_To[2:0] = 3'b110;
                         Set_BusA_To[2:0] = 3'b111;
@@ -2475,10 +2643,15 @@ module tv80_mcode
               8'b10100010 , 8'b10101010 , 8'b10110010 , 8'b10111010  :
                 begin
                   // INI, IND, INIR, INDR
+                  // S32: the opcode fetch is 5 clocks and the memory write
+                  // 3 (Zilog UM0080 INI: M cycles 4,5,4,3; MAME z80.lst
+                  // ini). Upstream had 4 and 4: the same 16 clocks, with the
+                  // port read and the write each one clock early.
                   MCycles = 3'b100;
                   case (1'b1) // MCycle
                     MCycle[0] :
                       begin
+                        TStates = 3'b101;
                         Set_Addr_To = aBC;
                         Set_BusB_To = 4'b1010;
                         Set_BusA_To = 4'b0000;
@@ -2504,9 +2677,12 @@ module tv80_mcode
                           begin
 			    IncDec_16 = 4'b1110;
                           end
-                        TStates = 3'b100;
                         Write = 1'b1;
                         I_BTR = 1'b1;
+                        // S32: C on bus B for the block-I/O flags
+                        // (tv80_core, "block I/O flags"); dout was
+                        // loaded from bus B on this cycle's T1 already
+                        Set_BusB_To = 4'b0001;
                       end // case: 3
                     
                     MCycle[3] :
@@ -2562,6 +2738,8 @@ module tv80_mcode
                         IORQ = 1'b1;
                         Write = 1'b1;
                         I_BTR = 1'b1;
+                        // S32: L on bus B for the block-I/O flags
+                        Set_BusB_To = 4'b0101;
                       end // case: 3
                     
                     MCycle[3] :

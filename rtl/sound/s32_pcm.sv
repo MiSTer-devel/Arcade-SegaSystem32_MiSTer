@@ -154,6 +154,15 @@ module s32_pcm (
     logic signed [21:0] acc_l, acc_r;
 
     // ------------------------------------------------------ CPU writes
+    // a CPU write that reloads the address of the channel the engine is on
+    logic mix_kill;
+    wire  cpu_reload = sel && we && !addr[12] &&
+                       ((addr[3:0] == 4'h6 && cbank == mix_ch && !ch_en[cbank]) ||
+                        (addr[3:0] == 4'h8 && wdata[mix_ch]));
+    // the engine has found the channel on and a writeback will follow
+    wire  eng_commit = (pst == P_FETCH && !wq_wait && ch_en[mix_ch])
+                       || pst == P_SAMPLE || pst == P_LOOPRD || pst == P_LOOPS;
+
     always_ff @(posedge clk) begin
         if (rst) begin
             enable <= 1'b0;
@@ -201,17 +210,30 @@ module s32_pcm (
         end
         // sample engine address writeback: never dropped for an
         // unrelated CPU register write (that would repeat a sample).
-        // Defers only on a true same-channel
-        // conflict: the CPU setting this channel's start address
-        // (reg 6 while disabled) or restarting it via key-on (reg 8
-        // with this channel's bit) — there the CPU wins, matching the
-        // real part's restart semantics.
-        if (mix_wb && !(sel && we && !addr[12] &&
-                ((addr[3:0] == 4'h6 && cbank == mix_ch
-                  && !ch_en[cbank]) ||
-                 (addr[3:0] == 4'h8 && wdata[mix_ch]))))
-            ch_addr[mix_ch] <= mix_addr_next;
+        // Dropped only on a true same-channel conflict: the CPU setting
+        // this channel's start address (reg 6 while disabled) or switching
+        // it off (reg 8 with this channel's bit), which reloads the address
+        // from ST. There the CPU wins: MAME's write is atomic between two
+        // samples and leaves addr = start << 19.
+        //
+        // The conflict is not only the writeback's own clock. The engine
+        // takes the channel's address into mix_addr, commits to the channel
+        // when it finds it on, and writes the stepped address back two
+        // clocks later (five past a loop marker). A switch-off landing on
+        // any clock from the commit on used to be overwritten by that
+        // writeback: the channel was off with its address one step past
+        // where it had been, not at its start, and a key-on with no ST
+        // write before it (or another reg 8 write with the bit set) played
+        // from there. mix_kill remembers the reload until the writeback it
+        // has to stop (sim/s32_pcm phase 8).
+        if (mix_wb) begin
+            if (!cpu_reload && !mix_kill)
+                ch_addr[mix_ch] <= mix_addr_next;
+            mix_kill <= 1'b0;
+        end else if (cpu_reload && eng_commit)
+            mix_kill <= 1'b1;
         end
+        if (rst) mix_kill <= 1'b0;
     end
 
     // ---------------------------------------------------- sample engine

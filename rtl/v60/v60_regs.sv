@@ -34,7 +34,11 @@
 //     6 TR, 7 SYCW, 8 TKCW, 9 PIR (read-only), 15 PSW2. IDs 10-14 are
 //     reserved. IDs 16-28 are the area-table and address-trap registers of
 //     the memory-management and debug hardware, which this core does not
-//     model: they read 0 and a load is dropped. Before 2026-11-11 the ID
+//     model: a load is dropped and they read their power-up value, which
+//     s32tech ("V60 details", reset values, read on the chip) gives as 0
+//     for the area-table registers and TRMOD (16-24) and FFFFFFFFh for
+//     ADTR0, ADTR1, ADTMR0 and ADTMR1 (25-28). The four read 0 here until
+//     2026-11-16, as in MAME. Before 2026-11-11 the ID
 //     was four bits wide, so `ldpr x,#17` (ATLR0) loaded L0SP and #21 the
 //     SBR, and PSW2 sat at the reserved ID 10.
 //   - PSW[3:0] = {CY,OV,S,Z} flag nibble is updated either by full PSW
@@ -43,8 +47,11 @@
 // Reset values (manual Figure 8-6, p.8-20): PSW = 10000000h (IS set, level
 // 0, interrupts masked), SYCW = 00000070h, TKCW = 0000E000h, PSW2 =
 // 0000F002h. PIR is the read-only processor ID, 000060xxh for the V60
-// (p.3-12: PT = 0110 0000 in bits 15:8, bits 7:0 reserved to NEC); the low
-// byte reads 00 here, as in MAME.
+// (p.3-12: PT = 0110 0000 in bits 15:8, bits 7:0 reserved to NEC). The low
+// byte is 08h: s32tech ("V60 details", PIR values) read 00006008h from the
+// uPD70616R-16, the 68-pin ceramic PGA this board carries at IC34, and
+// 00006010h from the QFP uPD70615GD-16. It read 00 here, as in MAME, until
+// 2026-11-16 (OPEN-QUESTIONS Q68).
 //
 // Two combinational read ports + one write port cover the microcode
 // datapath (one uop reads up to two registers, writes one).
@@ -102,7 +109,7 @@ module v60_regs (
     logic [31:0] sbank [0:4];        // ISP, L0SP..L3SP
     logic [31:0] psw_q;
     logic [31:0] sbr, tr, sycw, tkcw, psw2;
-    localparam logic [31:0] PIR_V60 = 32'h0000_6000;
+    localparam logic [31:0] PIR_V60 = 32'h0000_6008;   // uPD70616R-16
 
     // active stack bank: ISP when PSW.IS, else L0SP+EL
     logic [2:0] sp_sel;
@@ -136,6 +143,8 @@ module v60_regs (
             PR_TKCW: preg_rdata = tkcw;
             PR_PIR:  preg_rdata = PIR_V60;
             PR_PSW2: preg_rdata = psw2;
+            // ADTR0, ADTR1, ADTMR0, ADTMR1: not modelled, power-up value
+            5'd25, 5'd26, 5'd27, 5'd28: preg_rdata = 32'hFFFF_FFFF;
             default: preg_rdata = 32'd0;
         endcase
     end

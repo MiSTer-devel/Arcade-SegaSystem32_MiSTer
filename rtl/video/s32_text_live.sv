@@ -23,6 +23,14 @@
 // The beam reads the store through a registered read (tbq_*, 1 clk) so it
 // maps to MLAB; the shift within a tile is combinational off the beam dot.
 // The beam never waits; only the walk can pause (vr_ok low).
+//
+// Screen flip ($31FF00 bit 9, s32tech "1= Text+NBG3-0 X+Y flip"; MAME
+// segas32_v.cpp update_tilemap_text sets TILEMAP_FLIPX | TILEMAP_FLIPY):
+// the picture turns 180 degrees about the visible area, so screen (x, y)
+// shows source (last - x, 223 - y). The walk takes the flip with its line
+// (it fetches source row 223 - line into the same store columns) and the
+// beam reads the store backwards: column (39 or 51) - x/8, dots right to
+// left. The text layer has no flip bit of its own.
 
 module s32_text_live (
     input  logic        clk,
@@ -32,6 +40,7 @@ module s32_text_live (
     input  logic        line_start,   // beam stream start (HBLANK, BF_FSTART)
     input  logic [7:0]  line,         // upcoming visible line (sampled at row_start)
     input  logic [15:0] r5c,          // text base regs ($31FF5C), from the top
+    input  logic        flip,         // $31FF00 bit 9 (sampled at row_start)
 
     // row-transfer walk port (shared VRAM port B, granted by the arbiter)
     input  logic        row_start,
@@ -58,7 +67,9 @@ module s32_text_live (
         pack_row = {w_lo[7:0], w_lo[15:8], w_hi[7:0], w_hi[15:8]};
     endfunction
 
-    logic [7:0] line_q;
+    logic [7:0] line_q;               // source row of the walk (flip applied)
+    logic       flip_q;               // the walk's flip; show_flip = the beam's
+    logic       show_flip;
     logic [4:0] ty;  assign ty = line_q[7:3];
     logic [2:0] py;  assign py = line_q[2:0];
 
@@ -165,7 +176,8 @@ module s32_text_live (
             endcase
             cap <= C_NONE;
             if (row_start) begin
-                line_q    <= line;
+                line_q    <= flip ? (8'd223 - line) : line;
+                flip_q    <= flip;
                 wide_q    <= wide;
                 ftx       <= 6'd0;
                 rv[walk_bank_nx] <= 1'b0;   // the bank being (re)filled
@@ -199,15 +211,21 @@ module s32_text_live (
     // beam position: pixctr advances one dot per cen_pix from line_start
     logic [8:0] pixctr;               // 0..319 (415 when wide)
     wire  [8:0] pixlast = wide ? 9'd415 : 9'd319;
-    logic [5:0] beam_tx; assign beam_tx = pixctr[8:3];   // tile column
-    logic [2:0] beam_px; assign beam_px = pixctr[2:0];   // dot within tile
+    // flipped: the store is read from its last column back, dots reversed
+    wire  [5:0] collast = wide ? 6'd51 : 6'd39;
+    logic [5:0] beam_tx;              // tile column
+    logic [2:0] beam_px;              // dot within tile
+    assign beam_tx = show_flip ? (collast - pixctr[8:3]) : pixctr[8:3];
+    assign beam_px = show_flip ? ~pixctr[2:0] : pixctr[2:0];
 
     always_ff @(posedge clk) begin
-        if (rst)
-            pixctr <= 9'd0;
-        else if (line_start)
-            pixctr <= 9'd0;
-        else if (cen_pix && pixctr != pixlast)
+        if (rst) begin
+            pixctr    <= 9'd0;
+            show_flip <= 1'b0;
+        end else if (line_start) begin
+            pixctr    <= 9'd0;
+            show_flip <= flip_q;      // the walk for this line is done by now
+        end else if (cen_pix && pixctr != pixlast)
             pixctr <= pixctr + 9'd1;
     end
 

@@ -16,6 +16,24 @@
 //        only its readback quirk (below) is modelled, not the buffer
 //   D/F  direction register
 //
+// Output pins (2026-11-16). A port set as an input does not drive its pins:
+// `out_pins` carries the latch only where the direction bit is 1 and 0
+// elsewhere, as MAME's device does (write, cases 0-7 and 0xf: the port
+// callback gets the latch on a write to an output port and on the port
+// turning into an output, and 0 when it turns into an input). Until then
+// s32_sys took the EEPROM lines and the tile bank straight from the latch.
+// No game in the library writes those bits while the port is an input
+// (tools/mame/s32_iodir_census.lua, OPEN-QUESTIONS Q72), so nothing a game
+// does changes; what the undriven pins really sit at on the board (pull
+// resistors) is the open half of Q72. `out_latches` stays for benches.
+//
+// s32tech names the two configuration registers the other way round
+// (REG1 = direction at $C0001C, REG2 = CNT at $C0001E). The games settle
+// it: all eighteen write $C8 to $C0001E, a direction mask that makes
+// exactly ports D, G and H outputs, and $84/$86 to $C0001C, the sound
+// reset release and the display enable. That is MAME's order and this
+// module's.
+//
 // On System 32 single: port D latch drives the EEPROM (bit7 DI,
 // bit6 SCLK, bit5 CS), port G = SW2 outputs, port H = tilebank;
 // port F input carries SW1 DIPs (low nibble), service/test switches
@@ -33,6 +51,7 @@ module s32_io5296 (
 
     input  logic [63:0] in_ports,        // {H,...,A} inputs, 8x8
     output logic [63:0] out_latches,     // {H,...,A} output latches
+    output logic [63:0] out_pins,        // {H,...,A} as driven: 0 if input
     output logic [7:0]  dir,
     output logic [7:0]  cnt
 );
@@ -45,6 +64,7 @@ module s32_io5296 (
         for (gp = 0; gp < 8; gp = gp + 1) begin : g_ports
             assign in_port[gp] = in_ports[8*gp +: 8];
             assign out_latches[8*gp +: 8] = out_latch[gp];
+            assign out_pins[8*gp +: 8]    = dir[gp] ? out_latch[gp] : 8'h00;
         end
     endgenerate
 

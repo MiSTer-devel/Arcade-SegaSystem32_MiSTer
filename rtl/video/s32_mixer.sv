@@ -543,6 +543,9 @@ module s32_mixer (
         // mix_all_layers); the two differ only on a shadowed channel that a
         // colour offset pushed outside 0..31. The exact analog ratio is not
         // measured.
+        // S32_MIX_SHADOW_MAME (benches only, sim/s32_video_mixfuzz.sh) takes
+        // MAME's order instead, so that a fuzz sample which differs from
+        // MAME can be told apart: this known difference, or a new one.
         outr = br  < 0 ? 5'd0 : (br  > 31 ? 5'd31 : br[4:0]);
         outg = bg_ < 0 ? 5'd0 : (bg_ > 31 ? 5'd31 : bg_[4:0]);
         outb = bb  < 0 ? 5'd0 : (bb  > 31 ? 5'd31 : bb[4:0]);

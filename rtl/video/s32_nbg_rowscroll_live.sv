@@ -53,6 +53,9 @@ module s32_nbg_rowscroll_live (
 
     // decoded configuration
     input  logic        bg3,           // 0 = NBG2, 1 = NBG3
+    // pages and scroll: as s32_video took them at the frame's set-up point
+    // (once a frame, with NBG0/1's: OPEN-QUESTIONS Q54), not the live
+    // registers
     input  logic [6:0]  page_a,
     input  logic [6:0]  page_b,
     input  logic [6:0]  page_c,

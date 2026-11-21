@@ -584,6 +584,7 @@ module s32_sys (
 
     logic [63:0] io_in;
     logic [63:0] io_out;
+    logic [63:0] io_pin;          // port pins: the latch where the port is an output
     logic [3:0]  jp_reply;            // s32_jpdrive, below
     assign io_in[7:0]   = in_p1;
     assign io_in[15:8]  = in_p2;
@@ -603,7 +604,8 @@ module s32_sys (
         .clk(clk), .rst(rst),
         .sel(io_sel), .we(io_we), .offset(io_offset),
         .wdata(io_wdata), .rdata(io_rdata),
-        .in_ports(io_in), .out_latches(io_out), .dir(io_dir), .cnt(io_cnt)
+        .in_ports(io_in), .out_latches(io_out), .out_pins(io_pin),
+        .dir(io_dir), .cnt(io_cnt)
     );
 
     // Jurassic Park's drive board: port G's pins carry the latch while
@@ -611,14 +613,14 @@ module s32_sys (
     // it is an input
     s32_jpdrive u_jpdrive (
         .clk(clk), .rst(rst),
-        .cnb_g(io_dir[6] ? io_out[55:48] : 8'h00),
+        .cnb_g(io_pin[55:48]),
         .reply(jp_reply)
     );
 
     // port D latch drives the EEPROM
-    assign ee_di   = io_out[31];
-    assign ee_sclk = io_out[30];
-    assign ee_cs   = io_out[29];
+    assign ee_di   = io_pin[31];
+    assign ee_sclk = io_pin[30];
+    assign ee_cs   = io_pin[29];
 
     // trackball board: three uPD4701A, selected by trk_offset[3:2]
     logic        trk_sel, trk_we;
@@ -763,7 +765,7 @@ module s32_sys (
         .cpu_addr(vid_addr),
         .cpu_wdata(vid_wdata), .cpu_bsel(vid_bsel), .cpu_rdata(vid_rdata),
         // io5296 port H bit 0 = external tilebank latch (bank bit 1)
-        .tilebank_ext(io_out[56]),
+        .tilebank_ext(io_pin[56]),
         .rom_re(trom_re), .rom_addr(trom_addr), .rom_rdata(trom_data),
         .rom_ack(trom_ack),
         .spr_re(fbr_re), .spr_x(fbr_x), .spr_line(fbr_line),

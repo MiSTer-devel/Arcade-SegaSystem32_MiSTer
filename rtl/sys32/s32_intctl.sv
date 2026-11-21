@@ -2,8 +2,18 @@
 //
 // References: s32tech, "Interrupt controller" (real-hardware notes);
 // behavior cross-checked against MAME segas32 update_irq_state (lowest
-// pending unmasked vector wins; enable mask is inverted; an interrupt
-// source marks every vector whose source register selects it).
+// pending unmasked vector wins; enable mask is inverted).
+//
+// A source that several vectors select (2026-11-16, OPEN-QUESTIONS Q75).
+// s32tech, from a board: "If two or more each vectors uses the same source,
+// only the highest priority one is used. (e.g. if 1,3,4 were assigned to
+// V-Blank, 1 occurs while 3 and 4 do not)". So an event marks only the
+// lowest-numbered vector whose source register selects it. MAME's
+// signal_v60_irq marks every such vector, and the lower-priority ones then
+// fire one after another as each is acknowledged; this module copied that
+// until this date. Every game in the library gives the five vectors five
+// different sources (the vecsrc lines of tools/mame/s32_timer_census.lua,
+// all 18 games), so no game can tell.
 //
 // Byte registers at 0xD00000-0xD0000F (V60 low byte lanes), mirrored
 // through 0xD7FFFF:
@@ -31,10 +41,13 @@
 // access to MSB or LSB" and "Value of $0000 is fastest". A zero load starts
 // the timer like any other and expires on the next count tick. MAME's
 // int_control_w drops a zero duration ("if (duration)") and never fires,
-// which the core used to copy. The only zero load any of the 18 games makes is
-// Air Rescue's boot (PC 060076 writes $D00000-$D0000F byte by byte: Timer A
-// LSB $00, then MSB $04), where the two rules differ only if a count tick
-// lands between the two byte cycles. A 16-bit V60 write is ONE bus cycle on
+// which the core used to copy. The zero loads the 18 games make are at boot,
+// in Air Rescue (PC 060076 writes $D00000-$D0000F byte by byte: Timer A
+// LSB $00, then MSB $04) and in Alien3 (the same two bytes; found
+// 2026-11-16 when the census was re-armed at time zero, Q10), where the two
+// rules differ only if a count tick lands between the two byte cycles.
+// Seventeen of the eighteen games load both timers that way once, one byte
+// at a time, in their first frame. A 16-bit V60 write is ONE bus cycle on
 // the 315-5385, but the fabric hands it over as two byte cycles, so `wmore`
 // ("another byte of this access follows") holds back the low-byte restart
 // and the high byte then loads and starts both halves together. Without it a
@@ -107,10 +120,13 @@ module s32_intctl (
 
     // one pending bit per vector; a source event marks every vector
     // whose select register names it
+    // the highest-priority (lowest-numbered) vector that selects `code`
     function automatic logic [4:0] src_hits (input logic [2:0] code);
-        src_hits = {vecsrc[4] == code, vecsrc[3] == code,
-                    vecsrc[2] == code, vecsrc[1] == code,
-                    vecsrc[0] == code};
+        logic [4:0] m;
+        m = {vecsrc[4] == code, vecsrc[3] == code,
+             vecsrc[2] == code, vecsrc[1] == code,
+             vecsrc[0] == code};
+        src_hits = m & (~m + 5'd1);
     endfunction
 
     // pending set/clear masks, computed combinationally and applied once,

@@ -436,6 +436,12 @@ module s32_video (
     assign r00 = vreg(8'h00);
     assign r02 = vreg(8'h02);
     assign r8e = vreg(8'h8E);
+    // $31FF8E bits 8-11: NBG0-3 draw pen 0 (OPEN-QUESTIONS Q14). MAME leaves
+    // these bits unread; S32_OPAQUE_MAME (benches only,
+    // sim/s32_video_mixfuzz.sh) does the same, so that a fuzz sample which
+    // differs from MAME can be told apart: this known difference, or a new
+    // one.
+    wire [3:0] nbg_opaque = r8e[11:8];
 
     // the frame's width (see the timing block): $31FF00 bit 15 at the last
     // dot of the last visible line, so the raster switches during vblank and
@@ -522,6 +528,7 @@ module s32_video (
         .clk(clk), .rst(rst),
         .cen_pix(bf_pix), .wide(wide),
         .line_start(bf_ls), .line(row_line), .r5c(vreg(8'h5C)),
+        .flip(r00[9]),
         .row_start(row_start), .walk_en(lay_en[0]),
         .vr_ok(row_gnt[0] && cen_r && !rnd_stall),
         .vr_busy(tw_busy), .vr_re(),
@@ -743,7 +750,7 @@ module s32_video (
                 .pf_vld(pfc_vld[zli]), .pf_col(pfc_col[zli]),
                 .pf_addr(pfc_addr[zli]), .pf_next(pfc_next[zli]),
                 .pf_done(), .col(beam_col[zli]),
-                .opaque(r8e[8 + zli]),
+                .opaque(nbg_opaque[zli]),
                 .pix(zl_pix[zli])
             );
         end
@@ -757,17 +764,56 @@ module s32_video (
     logic       rl_win_act [0:1];
     logic [9:0] rl_win_lo  [0:1];
     logic [9:0] rl_win_hi  [0:1];
+    // NBG2/3's scroll registers ($31FF22/26, $31FF2A/2E) are taken once a
+    // frame, with the NBG0/1 set-up (bf_zinit), not read at every row
+    // transfer. Board evidence (OPEN-QUESTIONS Q54, 2026-11-18): Arabian
+    // Fight runs its frame from V-blank OUT and writes every scroll
+    // register with the beam in the picture; NBG2's Y scroll twice, first
+    // NBG0's value and some twenty lines later its own (core lines 18 and
+    // 40, MAME 9 and 22). Read per line, the sea of stage 1 (NBG2) sat
+    // (NBG0 Y - NBG2 Y) lines out of place between the two writes on every
+    // frame. A direct capture of a real board shows no such band: its
+    // horizon follows the ship at 1.5 lines to 1 through lines 8 to 55,
+    // never 1 to 1. MAME draws a frame from the registers at its end: the
+    // same picture, a frame sooner than a set-up point in the blanking can
+    // show it (as for NBG0/1). Measured for NBG2's Y scroll only; X and
+    // NBG3 are taken with it as one set-up.
+    // The page registers ($31FF48/4A, $31FF4C/4E) go with them. That is
+    // not measured: it follows from the scroll, from MAME, and from NBG0/1,
+    // whose pages were already taken here. Burning Rival's fights and
+    // Super Visual Football's pitch animate by moving all four layers to
+    // another set of pages in one go, with the beam in the picture; with
+    // NBG2/3's pages read at every row transfer those two layers changed
+    // on that frame from the write's line down and NBG0/1 on the next, a
+    // picture neither a per-line nor a per-frame chip can draw. $31FF04
+    // and the table words are still read per line.
+    logic [15:0] rl_hscr [0:1];
+    logic [15:0] rl_vscr [0:1];
+    logic [15:0] rl_pgab [0:1];
+    logic [15:0] rl_pgcd [0:1];
+    always_ff @(posedge clk)
+        if (rst) begin
+            rl_hscr[0] <= 16'd0; rl_vscr[0] <= 16'd0;
+            rl_hscr[1] <= 16'd0; rl_vscr[1] <= 16'd0;
+            rl_pgab[0] <= 16'd0; rl_pgcd[0] <= 16'd0;
+            rl_pgab[1] <= 16'd0; rl_pgcd[1] <= 16'd0;
+        end else if (bf_zinit) begin
+            rl_hscr[0] <= vreg(8'h22); rl_vscr[0] <= vreg(8'h26);
+            rl_hscr[1] <= vreg(8'h2A); rl_vscr[1] <= vreg(8'h2E);
+            rl_pgab[0] <= vreg(8'h48); rl_pgcd[0] <= vreg(8'h4A);
+            rl_pgab[1] <= vreg(8'h4C); rl_pgcd[1] <= vreg(8'h4E);
+        end
     generate
         for (rli = 0; rli < 2; rli = rli + 1) begin : grl
             s32_nbg_rowscroll_live u_rl (
                 .clk(clk), .rst(rst), .cen_pix(bf_pix), .wide(wide),
                 .line_start(bf_ls), .line(row_line), .bg3(1'(rli)),
-                .page_a(7'(vreg(8'h48 + 8'(4*rli)) & 16'h7F)),
-                .page_b(7'((vreg(8'h48 + 8'(4*rli)) >> 8) & 16'h7F)),
-                .page_c(7'(vreg(8'h4A + 8'(4*rli)) & 16'h7F)),
-                .page_d(7'((vreg(8'h4A + 8'(4*rli)) >> 8) & 16'h7F)),
-                .hscr_i(vreg(8'h22 + 8'(8*rli))),
-                .vscr_i(vreg(8'h26 + 8'(8*rli))),
+                .page_a(rl_pgab[rli][6:0]),
+                .page_b(rl_pgab[rli][14:8]),
+                .page_c(rl_pgcd[rli][6:0]),
+                .page_d(rl_pgcd[rli][14:8]),
+                .hscr_i(rl_hscr[rli]),
+                .vscr_i(rl_vscr[rli]),
                 .center_x(vreg(8'h38 + 8'(4*rli))),
                 .r04(vreg(8'h04)),
                 .bank({tilebank_ext, r00[10]}), .flip(r00[9] ^ r00[2 + rli]),
@@ -785,7 +831,7 @@ module s32_video (
                 .win_mode(rl_win_mode[rli]),
                 .win_active(rl_win_act[rli]),
                 .win_lo(rl_win_lo[rli]), .win_hi(rl_win_hi[rli]),
-                .opaque(r8e[10 + rli]),
+                .opaque(nbg_opaque[2 + rli]),
                 .pix(rl_pix[rli])
             );
         end
