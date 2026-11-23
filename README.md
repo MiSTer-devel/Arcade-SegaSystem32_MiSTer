@@ -359,6 +359,16 @@ Things you may notice, or may want to know:
   rotate count is a signed byte, so counts past the operand's width work
   as the manual describes. MAME does none of these. No game here is known
   to depend on them.
+- **V60 instructions no game here uses.** The V60 has more instructions
+  than these games run. Most of the rest are implemented from NEC's manual
+  as well (bit-string logic, bit-field compare, decimal conversion, stack
+  frames, test-and-set, the I/O port instructions and others). An opcode
+  with no instruction, a privileged instruction outside execution level 0
+  and an illegal level operand take the V60's own exceptions, as on the
+  chip; MAME has none of those exceptions. Not implemented: floating
+  point, the memory-management table instructions and a few string forms
+  the manual does not fully define. The core stops if a program runs one.
+  No game here is known to.
 - **Interval timers** load and start on every write, a zero count included,
   as the hardware notes describe (MAME ignores a zero count). Only Air
   Rescue's power-on writes one.

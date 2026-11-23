@@ -96,7 +96,10 @@ module v60_regs (
     input  logic        sp_save,      // sttask: active cache <- SP
     // SYCW, always visible: ldtask/sttask need its SPSI field (bits 11:8)
     // in the same cycle as the TR read/write on the preg port
-    output logic [31:0] sycw_o
+    output logic [31:0] sycw_o,
+    // TKCW's floating point trap enables, bits 8:4 (trapfl tests them
+    // against PSW bits 12:8 with no register read of its own)
+    output logic [4:0]  tkcw_fpt_o
 );
 
     // privileged register numbering (stpr/ldpr operand values)
@@ -131,6 +134,7 @@ module v60_regs (
     assign rdata_b = (raddr_b == 5'd31) ? sp_view : gpr[raddr_b];
     assign psw = psw_q;
     assign sycw_o = sycw;
+    assign tkcw_fpt_o = tkcw[8:4];
 
     always_comb begin
         unique case (preg_sel)

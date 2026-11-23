@@ -68,6 +68,17 @@ module v60_bcu (
     input  logic [31:0] c_addr,
     input  logic [31:0] c_wdata,
     input  logic [2:0]  c_size,      // bytes: 1 / 2 / 4
+    // The transaction is in the I/O address space (the core's in / out).
+    // Its bus cycles run with their normal timing, T1-T2-T3 plus the
+    // x_slots of the port address, but the memory fabric is never
+    // strobed: the board decodes no I/O cycle, so a read returns the
+    // undriven bus, all ones, and a write goes nowhere (s32tech "V60
+    // details": "The I/O ports are not used. Reading any I/O port returns
+    // $FF"). The cycle's length is an inference: s32tech's wait table at
+    // $E00000 is per megabyte of address and says nothing of the status
+    // lines, so an I/O cycle is given the waits of the megabyte its port
+    // address falls in (docs/OPEN-QUESTIONS.md Q68).
+    input  logic        c_io,
     output logic [31:0] c_rdata,
     output logic        busy,        // freezes the core (wait_hold term)
 
@@ -119,6 +130,7 @@ module v60_bcu (
     wire [2:0]  s_size  = d_req ? c_size  : 3'd2;
     wire        s_we    = d_req ? c_we    : 1'b0;
     wire [31:0] s_wdata = d_req ? c_wdata : 32'd0;
+    wire        s_io    = d_req && c_io;
 
     // ------------------------------------------------------- cycle plan
     // combinational, from the SELECTED transaction. Cycle 0 is
@@ -142,6 +154,7 @@ module v60_bcu (
     logic [31:0] q1_a, q2_a;
     logic [1:0]  q1_sz, q1_of;
     logic        t_we;
+    logic        t_io;                       // an I/O space transaction
     logic [31:0] t_wdata;
     logic        serving_fetch;              // the in-flight txn is a fetch
 
@@ -247,7 +260,7 @@ module v60_bcu (
             run <= 1'b0; pend_stb <= 1'b0;
             issued <= 1'b0; seen_hold <= 1'b0;
             tst <= T1; ci <= 2'd0; n_cyc <= 2'd0; xc <= 2'd0;
-            t_we <= 1'b0; fill_pend <= 1'b0;
+            t_we <= 1'b0; t_io <= 1'b0; fill_pend <= 1'b0;
             done_q <= 1'b0; serving_fetch <= 1'b0;
         end else begin
             if (fill_pend && cen16) begin
@@ -290,6 +303,7 @@ module v60_bcu (
                 q1_of         <= pl1_of;
                 q2_a          <= pl2_a;
                 t_we          <= s_we;
+                t_io          <= s_io;
                 t_wdata       <= s_wdata;
                 serving_fetch <= accept_fetch;
                 // $FF fill only for CORE data reads (fetch → pf_rdata)
@@ -301,10 +315,13 @@ module v60_bcu (
                 f_addr    <= s_addr;
                 f_size    <= {1'b0, pl0_sz};
                 f_wdata   <= wslice(s_wdata, 2'd0, pl0_sz);
-                pend_stb  <= 1'b1;
+                // an I/O cycle has no fabric service to wait for: no
+                // strobe, and it is complete as far as T3 is concerned.
+                // A read keeps the $FF fill above.
+                pend_stb  <= !s_io;
                 issued    <= 1'b0;
                 seen_hold <= 1'b0;
-                done_q    <= 1'b0;
+                done_q    <= s_io;
 `ifndef SYNTHESIS
                 if (d_req && c_size != 3'd1 && c_size != 3'd2
                     && c_size != 3'd4)
@@ -330,10 +347,10 @@ module v60_bcu (
                                 f_addr    <= nxt_a;
                                 f_size    <= {1'b0, nxt_sz};
                                 f_wdata   <= wslice(t_wdata, nxt_of, nxt_sz);
-                                pend_stb  <= 1'b1;
+                                pend_stb  <= !t_io;
                                 issued    <= 1'b0;
                                 seen_hold <= 1'b0;
-                                done_q    <= 1'b0;
+                                done_q    <= t_io;
                             end
                         end
                         // else: TW — T3 extends until the fabric is done

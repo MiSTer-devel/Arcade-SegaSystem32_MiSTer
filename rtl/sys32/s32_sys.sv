@@ -231,7 +231,7 @@ module s32_sys (
     // ------------------------------------------------------------ V60
     logic [31:0]  fetch_pc;
     logic [175:0] v_fetch_bytes;
-    logic         mem_re, mem_we;
+    logic         mem_re, mem_we, mem_io;
     logic [31:0]  mem_addr, mem_wdata;
     logic [2:0]   mem_size;
     logic [31:0]  mem_rdata;
@@ -315,7 +315,7 @@ module s32_sys (
         .fetch_pc(fetch_pc), .fetch_bytes(v_fetch_bytes),
         .fetch_len(live_len), .pc_jump(pc_jump),
         .mem_re(mem_re), .mem_we(mem_we), .mem_addr(mem_addr),
-        .mem_wdata(mem_wdata), .mem_size(mem_size),
+        .mem_wdata(mem_wdata), .mem_size(mem_size), .mem_io(mem_io),
         .mem_rdata(mem_rdata),
         .trap(trap), .trap_op(trap_op),
         // NMI tied off: the schematic (sheet 7) wires the MB3771 power
@@ -335,7 +335,7 @@ module s32_sys (
     v60_bcu u_bcu (
         .clk(clk), .rst(rst), .cen16(cen16),
         .c_re(mem_re), .c_we(mem_we), .c_addr(mem_addr),
-        .c_wdata(mem_wdata), .c_size(mem_size),
+        .c_wdata(mem_wdata), .c_size(mem_size), .c_io(mem_io),
         .c_rdata(mem_rdata), .busy(bcu_busy),
         .pf_req(pf_req), .pf_addr(pf_addr), .pf_grant(pf_grant),
         .pf_rdata(pf_rdata), .pf_done(pf_done),

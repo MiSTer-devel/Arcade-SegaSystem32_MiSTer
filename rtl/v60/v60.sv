@@ -2,9 +2,13 @@
 // resolution (v60_ea), register file (v60_regs) and the verified datapath
 // (v60_alu, v60_shifter, v60_muldiv) into an executing CPU.
 //
-// It implements the instructions the supported games execute, plus
-// external interrupts and NMI. An instruction it does not implement stops
-// the core in S_TRAP with `trap` set and the opcode on trap_op.
+// It implements the instructions the supported games execute, a first set
+// of those none of them runs (v60_gen_optab.py, ids 85-116), external
+// interrupts and NMI. An instruction the chip has and this core does not
+// stops the core in S_TRAP with `trap` set and the exec code on trap_op.
+// A reserved opcode, a privileged instruction at a level other than 0
+// (halt, in, out, clrtlb, clrtlba) and an illegal level operand (chlvl,
+// chka*) take the chip's instruction exceptions (ins_xcp).
 //
 // Instruction bytes arrive as a 22-byte window at fetch_pc (from the
 // prefetch queue, v60_pfu): the longest V60 instruction, two 9-byte
@@ -36,6 +40,9 @@ module v60 (
     output logic         mem_we,
     output logic [31:0]  mem_addr,
     output logic [2:0]   mem_size,     // 1, 2 or 4 bytes
+    // the transaction is in the I/O address space (in / out, manual
+    // p.4-10): the bus unit runs its cycles without the memory fabric
+    output logic         mem_io,
     output logic [31:0]  mem_wdata,
     input  logic [31:0]  mem_rdata,    // read data, right-aligned
 
@@ -382,6 +389,7 @@ module v60 (
     logic [5:0]  tk_idx;
     logic [31:0] tk_ptr;
     logic [31:0] sycw;                // v60_regs SYCW view
+    logic [4:0]  tkcw_fpt;            // TKCW[8:4], the FP trap enables
     // A privileged-register write is registered (preg_wen lands one cycle
     // after it is set), so a write whose register is not the ldpr operand
     // carries its select in pw_sel_q (ldtask's TR, TKCW and stack pointers)
@@ -448,19 +456,26 @@ module v60 (
         .preg_sel(preg_sel), .preg_rdata(preg_rdata),
         .preg_wen(preg_wen_m), .preg_wdata(preg_wdata_m),
         .preg_cache(preg_cache), .sp_save(sp_save),
-        .sycw_o(sycw)
+        .sycw_o(sycw), .tkcw_fpt_o(tkcw_fpt)
     );
 
     // movbsu (65) / movbsd (66): Format VIIb bit-string operands, resolved
-    // in bit-addressing mode (v60_ea header)
-    logic is_bs;
-    assign is_bs = (exec_q == 8'd65) || (exec_q == 8'd66);
+    // in bit-addressing mode (v60_ea header). The bit-string logic
+    // instructions (94-107) are the same walk with an operation on each
+    // bit: notbs, andbs, andnbs, orbs, ornbs, xorbs, xornbs, each upward
+    // (even id) and downward (odd id).
+    logic is_bsl, is_bs;
+    assign is_bsl = (exec_q >= 8'd94) && (exec_q <= 8'd107);
+    assign is_bs = (exec_q == 8'd65) || (exec_q == 8'd66) || is_bsl;
     // extbfs/z/l (67-69): operand 1 is a bit address, operand 2 the word
     // destination. insbfr/l (70/71): operand 1 the word source, operand 2 a
     // bit address. sch0bsu/sch1bsu (72/73): as extbf. adddc/subdc/subrdc
     // (74-76): byte operands, no bit addressing.
-    logic is_bf_ext, is_bf_ins, is_sb, is_dc;
-    assign is_bf_ext = (exec_q >= 8'd67) && (exec_q <= 8'd69);
+    // cmpbfs/z/l (109-111) extract a field as extbf does and compare it
+    // with operand 2, a word that is read, not written
+    logic is_bf_ext, is_bf_ins, is_sb, is_dc, is_bf_cmp;
+    assign is_bf_cmp = (exec_q >= 8'd109) && (exec_q <= 8'd111);
+    assign is_bf_ext = ((exec_q >= 8'd67) && (exec_q <= 8'd69)) || is_bf_cmp;
     assign is_bf_ins = (exec_q == 8'd70) || (exec_q == 8'd71);
     assign is_sb     = (exec_q == 8'd72) || (exec_q == 8'd73);
     assign is_dc     = (exec_q >= 8'd74) && (exec_q <= 8'd76);
@@ -525,7 +540,10 @@ module v60 (
     // they can't ride exec_q[3:0]; mux them onto ALU ops 10/11
     logic [3:0] alu_op;
     assign alu_op = (exec_q == 8'd58) ? 4'd10
-                  : (exec_q == 8'd59) ? 4'd11 : exec_q[3:0];
+                  : (exec_q == 8'd59) ? 4'd11
+                  : (exec_q == 8'd91) ? 4'd2      // caxi: flags of dst - Rn
+                  : is_bf_cmp ? 4'd2              // cmpbf: src - field
+                  : exec_q[3:0];
     v60_alu u_alu (
         .op(alu_op), .width(exec_width),
         .a(alu_a), .b(op1_val),
@@ -675,6 +693,12 @@ module v60 (
         pswm2 = (op == 8'h4A) ? 32'h0000_FFFF : 32'h00FF_FFFF;
     endfunction
 
+    // in (112) / out (113) run only at level 0 and with a port operand
+    // that has an address (the S_EXEC arm stops the core otherwise)
+    logic io_ok;
+    assign io_ok = (psw[25:24] == 2'd0)
+                && ((exec_q == 8'd112) ? op1_ismem : op2_ismem);
+
     // exec classification
     logic is_alu, is_shift, is_md, is_bcc, is_dbcc;
     assign is_alu   = (exec_q <= 8'd9)
@@ -695,6 +719,11 @@ module v60 (
                                                  // 2026-11-11: a stray bus
                                                  // read, even for length 0)
         (exec_q == 8'd64) ||                     // skpcd: src string address
+        (exec_q == 8'd93) ||                     // schcd: src string address
+        (exec_q == 8'd112) ||                    // in: the port's address
+        (exec_q == 8'd116) ||                    // clrtlb: va is a pointer
+        (exec_q == 8'd108) ||                    // chka*: va is a pointer
+                                                 // (va.p.r), never read
         (exec_q == 8'd38) ||                     // pop: write-only dest
                                                  // (manual p.7-79 dst.w.w)
         (exec_q == 8'd84) ||                     // mov.d: read in two
@@ -728,12 +757,16 @@ module v60 (
         (exec_q >= 8'd33 && exec_q <= 8'd36) ||
         (exec_q == 8'd41) || (exec_q == 8'd43) ||
         (exec_q == 8'd52) || (exec_q == 8'd64) ||   // skpcu/skpcd: char value
+        (exec_q == 8'd93) ||                        // schcd: char value
+        (exec_q == 8'd108) ||                       // chka*: level.b.r
+        is_bf_cmp ||                                // cmpbf: src.w.r
         (exec_q == 8'd55) ||                        // schcu: char value (a
                                                     // memory char was never
                                                     // read until 2026-11-11)
         (exec_q == 8'd29) ||                        // ldpr: regID.w.r in memory
         (exec_q == 8'd77) ||                        // chlvl: arg.b.r
         (exec_q == 8'd78) ||                        // ldtask: TCBptr.w.r
+        (exec_q == 8'd91) ||                        // caxi: dst.w.rwi
         is_dc;                                      // adddc/subdc: dst digits
 
     // adddc/subdc/subrdc (NEC V60 manual ADDDC p.7-6, SUBDC p.7-107, SUBRDC; MAME
@@ -767,6 +800,11 @@ module v60 (
         end
         dc_res = {4'(dc_bin / 8'd10), 4'(dc_bin % 8'd10)};
     end
+
+    // cvtd.pz / cvtd.zp results (driven below, where the Format VIIc
+    // extension byte is in scope)
+    logic [15:0] cvtd_pz;
+    logic [7:0]  cvtd_zp;
 
     // combinational execute result + flags
     logic [31:0] exec_res;
@@ -844,6 +882,33 @@ module v60 (
                     exec_setflags = 1'b1;
                 end
                 8'd42: exec_res = {31'd0, cond(op1_val[3:0], psw[3:0])};
+                8'd114: begin                               // cvtd.pz
+                    // Z unchanged if the source is zero, else cleared
+                    exec_res = {16'd0, cvtd_pz};
+                    exec_flags = {psw[3:1],
+                                  psw[0] & (op1_val[7:0] == 8'd0)};
+                    exec_setflags = 1'b1;
+                end
+                8'd115: begin                               // cvtd.zp
+                    // Z unchanged if the result is zero, else cleared
+                    exec_res = {24'd0, cvtd_zp};
+                    exec_flags = {psw[3:1], psw[0] & (cvtd_zp == 8'd0)};
+                    exec_setflags = 1'b1;
+                end
+                8'd85: exec_res = {24'd0, op1_val[0], op1_val[1], op1_val[2],
+                                   op1_val[3], op1_val[4], op1_val[5],
+                                   op1_val[6], op1_val[7]};         // rvbit
+                8'd90: begin                                // tasi
+                    // flags <- dst - FFh, a byte compare (manual p.7-110);
+                    // dst <- FFh. dst - FFh is dst + 1 in eight bits: borrow
+                    // unless dst is FFh, overflow from 7Fh only.
+                    tv = {24'd0, op1_val[7:0] + 8'd1};
+                    exec_res = 32'h0000_00FF;
+                    exec_flags = {op1_val[7:0] != 8'hFF,
+                                  !op1_val[7] && tv[7],
+                                  tv[7], op1_val[7:0] == 8'hFF};
+                    exec_setflags = 1'b1;
+                end
                 8'd74, 8'd75, 8'd76: begin                  // adddc/subdc/subrdc
                     exec_res = {24'd0, dc_res};
                     // CY = carry/borrow; Z cleared by a non-zero result or a
@@ -866,7 +931,14 @@ module v60 (
     // NMI edge detect + pend/busy
     logic nmi_q, nmi_pend, nmi_busy;
     logic xcp_nmi;                    // this entry is the NMI
-    logic xcp_zdv;                    // this entry is Integer Zero Divide
+    logic xcp_zdv;                    // this entry is an Integer exception
+                                      // (#21: Zero Divide, or brkv's Overflow)
+    logic xcp_fpx;                    // ... a floating point one (#22, trapfl)
+    // ... an instruction exception: slot 16 + xcp_ixn of the system base
+    // table (0 reserved instruction, 1 privileged instruction, 3 illegal
+    // addressing mode, 4 illegal data field)
+    logic       xcp_ins;
+    logic [2:0] xcp_ixn;
 
     // exception dispatch working registers
     logic [31:0] xcp_oldpsw, xcp_vecaddr, xcp_tgt;
@@ -904,6 +976,9 @@ module v60 (
     logic [7:0]  bs_sd, bs_dd;        // cached src / dst bytes
     logic        bs_needs, bs_needd, bs_wpend;
     logic        bs_down;
+    logic        bf_done;             // cmpbf: the field is in op1_val
+    logic [2:0]  bs_op;               // 0 move, 1 not, 2 and, 3 and-not,
+                                      // 4 or, 5 or-not, 6 xor, 7 xor-not
     logic [31:0] bs_o1, bs_o2;        // offsets moved to the starting bit
     assign bs_o1 = bs_off1 + (bs_down ? bs_len - 32'd1 : 32'd0);
     assign bs_o2 = bs_off2 + (bs_down ? bs_len - 32'd1 : 32'd0);
@@ -923,9 +998,11 @@ module v60 (
         bf_mask = (bf_n == 6'd32) ? 32'hFFFF_FFFF : ((32'd1 << bf_n) - 32'd1);
         bf_fld  = (mem_rdata >> bs_sb) & bf_mask;
         unique case (exec_q)
-            8'd67: bf_res = bf_fld | ((bf_n != 6'd0 && bf_fld[bf_n - 6'd1])
+            8'd67, 8'd109:
+                   bf_res = bf_fld | ((bf_n != 6'd0 && bf_fld[bf_n - 6'd1])
                                       ? ~bf_mask : 32'd0);   // sign extend
-            8'd69: bf_res = (bf_n == 6'd0) ? 32'd0
+            8'd69, 8'd111:
+                   bf_res = (bf_n == 6'd0) ? 32'd0
                                            : bf_fld << (6'd32 - bf_n); // left
             default: bf_res = bf_fld;                         // zero extend
         endcase
@@ -968,12 +1045,30 @@ module v60 (
     assign ext3_b = iw_e3[175:168];
     assign bf_ext = is_bf_ins ? ext3_b : ext1_b;
 
+    // CVTD (NEC V60 manual p.7-31 CVTD.PZ, p.7-32 CVTD.ZP; Format VIIc,
+    // the extension byte is the pattern operand, pat.b.r: like the other
+    // Format VII byte operands, a 7-bit immediate, or with bit 7 set the
+    // register it names, which S_EXEC puts on port A; a zone such as
+    // F0h can only come from a register). Packed to zoned: the byte's
+    // high digit goes to the low byte of the halfword and its low digit
+    // to the high byte, each ORed with the pattern. Zoned to packed: the
+    // reverse, from the low nibble of each byte. The chip first checks
+    // the digits (0-9) and, for zoned data, the zone nibbles against the
+    // pattern's, and raises Decimal Format with the destination
+    // unchanged; like MAME (opCVTDPZ / opCVTDZP) and like adddc here,
+    // the core computes with what it is given instead.
+    logic [7:0] cvtd_pat;
+    assign cvtd_pat = ext3_b[7] ? rd_a[7:0] : {1'b0, ext3_b[6:0]};
+    assign cvtd_pz = {{4'd0, op1_val[3:0]} | cvtd_pat,
+                      {4'd0, op1_val[7:4]} | cvtd_pat};
+    assign cvtd_zp = {op1_val[3:0], op1_val[11:8]};
+
     assign fetch_pc = pc;
 
     // ---------------------------------------------------- comb port drive
     // mem/reg port routing per state
     always_comb begin
-        mem_re = 1'b0; mem_we = 1'b0;
+        mem_re = 1'b0; mem_we = 1'b0; mem_io = 1'b0;
         mem_addr = 32'd0; mem_size = 3'd4; mem_wdata = 32'd0;
         ra_a = 5'd0;
         ra_b = ea_regsel;
@@ -1032,8 +1127,32 @@ module v60 (
                 ra_a = 5'd31;                       // SP for push/rsr/bsr
                 if (is_dbcc || exec_q == 8'h31) ra_a = b1[4:0];
                 if (is_dvx_op) ra_a = op2_reg_q + 5'd1;  // pair high
-                if (exec_q == 8'd46) begin          // retis: pop PC
+                if (exec_q == 8'd46 || exec_q == 8'd92) begin
+                    // retis / retiu: pop PC
                     mem_re = 1'b1; mem_addr = rd_a; mem_size = 3'd4;
+                end
+                if (exec_q == 8'd86) begin          // dispose: FP <- [FP]
+                    ra_a = 5'd30;
+                    mem_re = 1'b1; mem_addr = rd_a; mem_size = 3'd4;
+                end
+                if (exec_q == 8'd87) begin          // prepare: [-SP] <- FP
+                    ra_b = 5'd30;
+                    mem_we = 1'b1; mem_addr = rd_a - 32'd4; mem_size = 3'd4;
+                    mem_wdata = rd_b;
+                end
+                if (exec_q == 8'd91) ra_a = 5'd28;  // caxi: R28 for the store
+                if (exec_q == 8'd114) ra_a = ext3_b[4:0];   // cvtd.pz: the
+                                                    // pattern's register
+                // in / out: one access in the I/O space, at the port
+                // operand's address (the clocked arm has the conditions)
+                if (exec_q == 8'd112 && io_ok) begin
+                    mem_re = 1'b1; mem_io = 1'b1;
+                    mem_addr = op1_ea_q; mem_size = 3'(1 << s1_q);
+                end
+                if (exec_q == 8'd113 && io_ok) begin
+                    mem_we = 1'b1; mem_io = 1'b1;
+                    mem_addr = op2_ea_q; mem_size = 3'(1 << s2_q);
+                    mem_wdata = op1_val;
                 end
                 if (exec_q == 8'd27 || exec_q == 8'd45) begin
                     // rsr / ret: pop PC (ret then pops AP via S_RETIS1/2)
@@ -1238,6 +1357,29 @@ module v60 (
         endcase
     end
 
+    // Instruction exception entry (NEC manual p.8-7: "detected before the
+    // instruction executes and the exception information contains the PC
+    // of the instruction causing the fault"; frame p.8-16: exception
+    // code | 4, PSW, current PC; codes Table 8-1 p.8-19). Entered as every
+    // exception is (p.8-3): EL = 0; EM, TP, AE, TE cleared; ASA set; IE and
+    // IS unchanged. len_q is cleared so that S_XCP_P3's "pc + len_q" is
+    // the faulting instruction's own address. S_XCP_SBR reads the vector.
+    // Call it from S_EXEC or later only, never from S_DECODE: it sets
+    // psw_wen, which the register file captures one clk later, and the
+    // timing constraints count on exec_q having been still for a step by
+    // then (S32.sdc, the V60 block, rule 4).
+    task automatic ins_xcp (input logic [2:0] n, input logic [15:0] code);
+        xcp_oldpsw <= psw;
+        psw_wen <= 1'b1;
+        psw_wdata <= (psw & ~32'h2B03_0000) | 32'h8000_0000;   // PSW.ASA
+        xcp_code <= {code, 16'd4};
+        xcp_parm <= 1'b0; xcp_irq <= 1'b0; xcp_nmi <= 1'b0;
+        xcp_zdv <= 1'b0;  xcp_fpx <= 1'b0;
+        xcp_ins <= 1'b1;  xcp_ixn <= n;
+        len_q <= 6'd0;
+        state <= S_XCP_SBR;
+    endtask
+
     // ------------------------------------------------------- FSM (clocked)
     // Where operand 1's states lead. pop (38) comes through them LAST: "POP
     // is a shorter encoding of ... mov.w [sp+], dst" (manual p.7-79), so
@@ -1281,6 +1423,8 @@ module v60 (
             nmi_busy <= 1'b0;
             xcp_nmi <= 1'b0;
             xcp_zdv <= 1'b0;
+            xcp_fpx <= 1'b0;
+            xcp_ins <= 1'b0;
             xcp_parm <= 1'b0;
         end else if (wait_hold) begin
             // bus wait: everything stays exactly as-is (the one-shot
@@ -1335,10 +1479,14 @@ module v60 (
                     // FIXED architectural slot 2 (MAME v60_do_irq(2)).
                     // Integer Zero Divide uses SBT slot 21 (+84, Fig. 8-2).
                     xcp_vecaddr <= (preg_rdata & ~32'hFFF)
-                                 + (xcp_zdv ? 32'd84
+                                 + (xcp_ins ? ((32'd16 + {29'd0, xcp_ixn}) << 2)
+                                    : xcp_zdv ? 32'd84
+                                    : xcp_fpx ? 32'd88
                                     : xcp_nmi ? 32'd8
                                     : ((32'd64 + {29'd0, xcp_vecq}) << 2));
                     xcp_zdv <= 1'b0;
+                    xcp_fpx <= 1'b0;
+                    xcp_ins <= 1'b0;
                     state <= S_XCP_VEC;
                 end
 
@@ -1350,7 +1498,24 @@ module v60 (
                     op1_m_q <= dec_op1_m;     op2_m_q <= dec_op2_m;
                     op1_isreg <= 1'b0; op2_isreg <= 1'b0;
                     op1_ismem <= 1'b0; op2_ismem <= 1'b0;
-                    if (!ldec_valid || execop == 8'hFF) begin
+                    bf_done <= 1'b0;
+                    if (execop == 8'hFF) begin
+                        // an opcode with no instruction assigned (the
+                        // tables' UNHANDLED entries): Reserved
+                        // Instruction, exception #16, code 1000h (manual
+                        // p.8-7 "Reserved Opcode"). Until 2026-11-21 the
+                        // core stopped here as it does just below. The
+                        // exception is raised from S_EXEC, one step on,
+                        // not here: ins_xcp writes the PSW, and S32.sdc
+                        // (the V60 block, rule 4) gives exec_q two
+                        // periods into the register file because no
+                        // strobe of the file is set in the step exec_q
+                        // loads. Keep it so.
+                        state <= S_EXEC;
+                    end else if (!ldec_valid || execop == 8'hFD) begin
+                        // an instruction the chip has and this core does
+                        // not (exec code FD), or an operand encoding the
+                        // length decoder cannot size: stop, loudly
                         trap <= 1'b1; trap_op <= execop; state <= S_TRAP;
                     end else if (execop == 8'd39 || execop == 8'd40) begin
                         state <= S_OP1_EA;          // pushm/popm: mask op
@@ -1596,7 +1761,7 @@ module v60 (
                                 pc <= next_seq_pc; state <= S_FETCH;
                             end
                             8'd50, 8'd51, 8'd52, 8'd55, 8'd61, 8'd62,
-                            8'd64: begin
+                            8'd64, 8'd93: begin
                                 // movcu/movcd/skpcu/schcu — schcu (55) is
                                 // the skip scan with inverted match
                                 // polarity (stop on ==, not !=); identical
@@ -1609,12 +1774,17 @@ module v60 (
                                 // mode 0 with str_fill (S_STR_FILL).
                                 // skpcd (64) is skpcu scanning from the
                                 // tail (str_down; see S_STR_END1/END2).
+                                // schcd (93, manual p.7-96 SCHC: "from the
+                                // tail in the address decrement mode") is
+                                // both: schcu's polarity on skpcd's order.
                                 str_mode <= (exec_q == 8'd50 ||
                                              exec_q == 8'd62) ? 2'd0
                                           : (exec_q == 8'd51) ? 2'd1
                                           : (exec_q == 8'd61) ? 2'd3 : 2'd2;
-                                str_search <= (exec_q == 8'd55);
-                                str_down <= (exec_q == 8'd64);
+                                str_search <= (exec_q == 8'd55 ||
+                                               exec_q == 8'd93);
+                                str_down <= (exec_q == 8'd64 ||
+                                             exec_q == 8'd93);
                                 str_fill <= (exec_q == 8'd62);
                                 str_base1 <= op1_ea_q;
                                 str_base2 <= op2_ea_q;
@@ -1663,13 +1833,12 @@ module v60 (
                                 // exceptions p.8-11, exception processing
                                 // p.8-3. The new level must be 0-3 and not
                                 // less privileged than the current one,
-                                // else Illegal Data Field, which the core
-                                // does not model: it stops (S_TRAP, op F2)
-                                // rather than run on wrongly.
+                                // else Illegal Data Field (#20, code
+                                // 1400h; ins_xcp). Until 2026-11-21 the
+                                // core stopped there (S_TRAP, op F2).
                                 if (op1_val[7:0] > 8'd3 ||
                                     op1_val[1:0] > psw[25:24]) begin
-                                    trap <= 1'b1; trap_op <= 8'hF2;
-                                    state <= S_TRAP;
+                                    ins_xcp(3'd4, 16'h1400);    // Illegal Data Field
                                 end else begin
                                     // EL <- level; EM, TP, AE, TE cleared;
                                     // ASA set; IE and IS UNCHANGED (p.8-3:
@@ -1746,6 +1915,184 @@ module v60 (
                                 nmi_busy <= 1'b0;       // NMI window
                                 state <= S_RETIS1;      // reopens
                             end
+                            8'd92: begin                // retiu
+                                // Return from Interrupt (User), manual
+                                // p.7-88: retis's operation (PC, PSW popped,
+                                // SP += count) without its privilege. The
+                                // manual names RETIS as what ends an NMI
+                                // handler (p.8-26), so the NMI window is
+                                // left as it is. The Illegal Data Field test
+                                // (EL != 0 with IS set, or a return to a
+                                // more privileged level) and the
+                                // asynchronous traps are not modelled, as
+                                // for retis.
+                                state <= S_RETIS1;
+                            end
+                            8'd86: begin                // dispose
+                                // SP <- FP; FP <- [SP+] (manual p.7-35). The
+                                // word at FP is being read (comb, port A =
+                                // FP); SP takes FP + 4 now and FP the word
+                                // in S_POP_RD.
+                                wen <= 1'b1; waddr <= 5'd31;
+                                wdata <= rd_a + 32'd4;
+                                state <= S_POP_RD;
+                            end
+                            8'd87: begin                // prepare
+                                // tmp <- num; [-SP] <- FP (comb, port B =
+                                // FP); FP <- SP; SP <- SP - tmp (manual
+                                // p.7-81). num was read before the push, so
+                                // an operand through SP or FP sees the old
+                                // registers (MAME opPREPARE likewise). One
+                                // write port: SP follows in S_RET3.
+                                wen <= 1'b1; waddr <= 5'd30;
+                                wdata <= rd_a - 32'd4;
+                                state <= S_RET3;
+                            end
+                            8'd88, 8'd89: begin         // brkv / trapfl
+                                // brkv (manual p.7-13): "The OV flag is
+                                // tested and if set, an Integer Overflow
+                                // Exception occurs", #21, code 1501h.
+                                // trapfl (p.7-115): the same test on
+                                // TKCW[8:4] & PSW[12:8], a floating point
+                                // exception, #22. Its codes are 1601h
+                                // precision, 1602h underflow, 1604h
+                                // overflow, 1608h zero divide, 1610h invalid
+                                // operation (Table 8-1), the bit order of
+                                // the PSW flags FPR/FUD/FOV/FZD/FIV, so the
+                                // low byte is taken to be the flags that
+                                // fired (an inference when more than one
+                                // does). Both frames are the arithmetic
+                                // exceptions' (p.8-17): current PC, code|8,
+                                // PSW, next PC, entered as Zero Divide is
+                                // (S_MD_WAIT). MAME's brkv takes the
+                                // exception whatever OV is and writes a
+                                // count of 4; its trapfl is a fatalerror.
+                                if ((exec_q == 8'd88) ? psw[2]
+                                        : ((tkcw_fpt & psw[12:8]) != 5'd0)) begin
+                                    xcp_oldpsw <= psw;
+                                    psw_wen <= 1'b1;
+                                    psw_wdata <= (psw & ~32'h2B03_0000)
+                                               | 32'h8000_0000;   // PSW.ASA
+                                    xcp_code <= (exec_q == 8'd88)
+                                        ? {16'h1501, 16'd8}
+                                        : {8'h16, 3'd0, tkcw_fpt & psw[12:8],
+                                           16'd8};
+                                    xcp_parm <= 1'b1;
+                                    xcp_parw <= pc;
+                                    xcp_irq <= 1'b0;
+                                    xcp_nmi <= 1'b0;
+                                    xcp_zdv <= (exec_q == 8'd88);
+                                    xcp_fpx <= (exec_q == 8'd89);
+                                    state <= S_XCP_SBR;
+                                end else begin
+                                    pc <= next_seq_pc; state <= S_FETCH;
+                                end
+                            end
+                            8'd116: begin               // clrtlb / clrtlba
+                                // Clear TLB Entry (manual p.7-20) and Clear
+                                // All TLB Entries (p.7-21): a translation
+                                // buffer entry, or all of them, is marked
+                                // invalid; no flag, register or memory
+                                // changes, and both "can be executed in
+                                // either the real or the virtual address
+                                // mode". The core has no virtual mode, so
+                                // there is no buffer for the instruction to
+                                // act on and nothing that could observe one:
+                                // it does nothing. MAME skips both too.
+                                // Privileged: at a level other than 0,
+                                // Privileged Instruction, as for halt.
+                                if (psw[25:24] != 2'd0) begin
+                                    ins_xcp(3'd1, 16'h1100);    // Privileged Instruction
+                                end else begin
+                                    pc <= next_seq_pc; state <= S_FETCH;
+                                end
+                            end
+                            8'd112, 8'd113: begin       // in / out
+                                // IN (manual p.7-47): dst <- port. OUT
+                                // (p.7-78): port <- src. The port operand
+                                // is an address in the I/O space ("I/O
+                                // space accesses are always generated by
+                                // the execution of the privileged IN and
+                                // OUT instructions", p.4-10); MAME takes it
+                                // the same way (ReadAMAddress). The access
+                                // goes out with mem_io set, and the bus
+                                // unit answers it: this board decodes no
+                                // I/O cycle (s32tech "V60 details": "The
+                                // I/O ports are not used. Reading any I/O
+                                // port returns $FF"). Flags unchanged.
+                                // The manual prints opcodes 21/23/25 on
+                                // both pages; IN is 20/22/24, the even
+                                // code of each pair (MAME's table, and the
+                                // uPD70632 data sheet's: IN ends in 0, OUT
+                                // in 1).
+                                // Privileged: at a level other than 0,
+                                // Privileged Instruction (#17). A register
+                                // or immediate port is marked X in both
+                                // pages' addressing tables: Illegal
+                                // Addressing Mode (#19, code 1300h).
+                                if (psw[25:24] != 2'd0) begin
+                                    ins_xcp(3'd1, 16'h1100);    // Privileged Instruction
+                                end else if (!io_ok) begin
+                                    ins_xcp(3'd3, 16'h1300);    // Illegal Addressing Mode
+                                end else if (exec_q == 8'd112)
+                                    state <= S_POP_RD;  // the data, then S_WB
+                                else begin
+                                    pc <= next_seq_pc; state <= S_FETCH;
+                                end
+                            end
+                            8'hFF: ins_xcp(3'd0, 16'h1000);  // reserved
+                                                        // opcode, from
+                                                        // S_DECODE
+                            8'd108: begin               // chkar/chkaw/chkae
+                                // Check Access Permission (manual p.7-17):
+                                // "When executed in the real mode, the Z
+                                // flag will be set and the CY and S flags
+                                // cleared." Real mode is all this core
+                                // models (no MMU), so that is the whole
+                                // instruction; OV is not mentioned and
+                                // stays. MAME's opCHKAR/W/E write the same
+                                // flags. A level outside 0-3, or one more
+                                // privileged than the current level, is an
+                                // Illegal Data Field exception (#20), as
+                                // for chlvl.
+                                if (op2_val[7:0] > 8'd3 ||
+                                    op2_val[1:0] < psw[25:24]) begin
+                                    ins_xcp(3'd4, 16'h1400);    // Illegal Data Field
+                                end else begin
+                                    flags_wen <= 1'b1;
+                                    flags_wdata <= {1'b0, psw[2], 1'b0, 1'b1};
+                                    pc <= next_seq_pc; state <= S_FETCH;
+                                end
+                            end
+                            8'd91: begin                // caxi
+                                // Compare and Exchange Interlocked (manual
+                                // p.7-16): flags <- dst - Rn; if equal
+                                // dst <- R28, else Rn <- dst. Format I with
+                                // the direction field zero only; the other
+                                // encodings are an exception the core does
+                                // not model, so they stop it (S_TRAP, op
+                                // F3). The bus lock has no one to hold off
+                                // on this board (s32tech: TASI and CAXI work
+                                // on the shared RAM "without any side
+                                // effects"). MAME has no caxi.
+                                // (the table decodes 4C as Format I
+                                // whatever b1[7] is, so the Format II
+                                // bit is tested here)
+                                if (b1[7] || b1[5]) begin
+                                    trap <= 1'b1; trap_op <= 8'hF3;
+                                    state <= S_TRAP;
+                                end else begin
+                                    flags_wen <= 1'b1; flags_wdata <= alu_fo;
+                                    if (alu_fo[0]) begin
+                                        wb_res_q <= rd_a;       // R28
+                                        state <= S_WB;
+                                    end else begin
+                                        wen <= 1'b1; waddr <= op1_reg_q;
+                                        wdata <= op2_val;
+                                        pc <= next_seq_pc; state <= S_FETCH;
+                                    end
+                                end
+                            end
                             8'd45: begin                // ret: [SP] read comb;
                                 state <= S_RETIS1;      // shares retis's pops,
                             end                         // AP in place of PSW
@@ -1758,14 +2105,51 @@ module v60 (
                                 wdata <= op2_ea_q;
                                 state <= S_CALL2;
                             end
-                            8'd65, 8'd66: begin
+                            8'd65, 8'd66,
+                            8'd94, 8'd95, 8'd96, 8'd97, 8'd98, 8'd99,
+                            8'd100, 8'd101, 8'd102, 8'd103, 8'd104,
+                            8'd105, 8'd106, 8'd107: begin
                                 // movbsu / movbsd (NEC V60 manual p.7-55,
                                 // MOVBS): copy blen bits from bsrc to bdst,
                                 // upward or downward; CY/OV/S/Z unchanged.
                                 // SegaSonic runs movbsd in its attract demo
                                 // (sonic 098FCE, sonicp 0897C0).
-                                bs_down <= (exec_q == 8'd66);
+                                // The logic instructions' pages (NOTBS
+                                // p.7-74, ANDBS p.7-9, ANDNBS p.7-10, ORBS
+                                // p.7-76, ORNBS p.7-77, XORBS p.7-121,
+                                // XORNBS p.7-122) are MOVBS's word for word
+                                // but for the operation: the same strings,
+                                // directions, R28/R27 and unchanged flags.
+                                // No game runs one and MAME has none.
+                                bs_down <= is_bsl ? exec_q[0]
+                                                  : (exec_q == 8'd66);
+                                bs_op <= is_bsl ? 3'((exec_q - 8'd92) >> 1)
+                                                : 3'd0;
                                 state <= S_BS_LEN;
+                            end
+                            8'd109, 8'd110, 8'd111: begin
+                                // cmpbfs / cmpbfz / cmpbfl (manual p.7-23):
+                                // "The designated bit field is extracted
+                                // using the specified mode and compared to
+                                // the source operand ... by subtracting the
+                                // bit field data from the word length
+                                // source operand"; a length of zero
+                                // subtracts zero. Two passes through this
+                                // state: the first starts the extraction
+                                // (S_BF_LEN, with extbf's wait: the
+                                // instruction is of its kind and has no row
+                                // of its own, Q39); S_BF_CAP then puts the
+                                // field in op1_val and comes back, and the
+                                // ALU's compare (a = src, b = field) gives
+                                // the flags. MAME has no cmpbf.
+                                if (bf_done) begin
+                                    flags_wen <= 1'b1; flags_wdata <= alu_fo;
+                                    pc <= next_seq_pc; state <= S_FETCH;
+                                end else begin
+                                    dw_cnt <= DW_EXTBF - 8'd1;
+                                    dw_ret <= S_BF_LEN;
+                                    state <= S_DWELL;
+                                end
                             end
                             8'd67, 8'd68, 8'd69, 8'd70, 8'd71,
                             8'd72, 8'd73: begin
@@ -1794,9 +2178,9 @@ module v60 (
                                 // S_FETCH then takes the interrupt with that
                                 // PC as the return address. HALT is
                                 // privileged: at EL != 0 it raises the
-                                // Privileged Instruction exception, which
-                                // the core does not model, so it still
-                                // parks there (S_TRAP, op 44). MAME skips
+                                // Privileged Instruction exception (#17,
+                                // code 1100h; ins_xcp; the core parked
+                                // there until 2026-11-21). MAME skips
                                 // halt ("It should wait for an interrupt").
                                 // Reached on these boards through the
                                 // games' exception vectors, which point at
@@ -1804,8 +2188,7 @@ module v60 (
                                 // 1007B8, spidman 9F000 -> 9F6BC):
                                 // docs/spidman-bringup.md section 4.5.
                                 if (psw[25:24] != 2'd0) begin
-                                    trap <= 1'b1; trap_op <= exec_q;
-                                    state <= S_TRAP;
+                                    ins_xcp(3'd1, 16'h1100);    // Privileged Instruction
                                 end else begin
                                     pc <= next_seq_pc;
                                     state <= S_HALT;
@@ -1981,6 +2364,10 @@ module v60 (
                 S_RET3: begin                       // ret: discard num bytes
                     wen <= 1'b1; waddr <= 5'd31;
                     wdata <= rd_a + 32'd8 + op1_val;
+                    if (exec_q == 8'd87) begin      // prepare: SP - 4 - num
+                        wdata <= rd_a - 32'd4 - op1_val;
+                        pc <= next_seq_pc;
+                    end
                     state <= S_FETCH;
                 end
                 S_CALL2: begin                      // call: next PC pushed
@@ -1993,6 +2380,12 @@ module v60 (
                 S_POP_RD: begin                     // rsr / pop consume
                     if (exec_q == 8'd27) begin
                         pc <= mem_rdata; pc_jump <= 1'b1; state <= S_FETCH;
+                    end else if (exec_q == 8'd112) begin    // in: to dst
+                        wb_res_q <= mem_rdata; state <= S_WB;
+                    end else if (exec_q == 8'd86) begin     // dispose: FP
+                        wen <= 1'b1; waddr <= 5'd30;
+                        wdata <= mem_rdata;
+                        pc <= next_seq_pc; state <= S_FETCH;
                     end else begin
                         // pop: the destination operand now, with the
                         // stepped SP in the register file (op1_next -> S_WB)
@@ -2277,7 +2670,17 @@ module v60 (
                     state <= S_BS_NEXT;
                 end
                 S_BS_BIT: begin
-                    bs_dd[bs_db] <= bs_sd[bs_sb];
+                    unique case (bs_op)             // bdst <- ...
+                        3'd0: bs_dd[bs_db] <=  bs_sd[bs_sb];
+                        3'd1: bs_dd[bs_db] <= ~bs_sd[bs_sb];
+                        3'd2: bs_dd[bs_db] <=  bs_sd[bs_sb] & bs_dd[bs_db];
+                        3'd3: bs_dd[bs_db] <= ~bs_sd[bs_sb] & bs_dd[bs_db];
+                        3'd4: bs_dd[bs_db] <=  bs_sd[bs_sb] | bs_dd[bs_db];
+                        3'd5: bs_dd[bs_db] <= ~bs_sd[bs_sb] | bs_dd[bs_db];
+                        3'd6: bs_dd[bs_db] <=  bs_sd[bs_sb] ^ bs_dd[bs_db];
+                        default:
+                              bs_dd[bs_db] <= ~bs_sd[bs_sb] ^ bs_dd[bs_db];
+                    endcase
                     bs_i <= bs_i + 32'd1;
                     if (bs_i + 32'd1 == bs_len)
                         state <= S_BS_FLUSH;        // R27/R28 stay on the
@@ -2337,6 +2740,10 @@ module v60 (
                     if (is_bf_ins) begin
                         wb_res_q <= bf_ins;
                         state <= S_BF_WR;
+                    end else if (is_bf_cmp) begin
+                        op1_val <= bf_res;           // S_EXEC compares
+                        bf_done <= 1'b1;
+                        state <= S_EXEC;
                     end else begin
                         wb_res_q <= bf_res;          // extbf: to dst via WB
                         state <= S_WB;
