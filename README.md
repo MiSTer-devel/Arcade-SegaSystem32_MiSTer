@@ -363,11 +363,23 @@ Things you may notice, or may want to know:
   than these games run. Most of the rest are implemented from NEC's manual
   as well (bit-string logic, bit-field compare, decimal conversion, stack
   frames, test-and-set, the I/O port instructions and others). An opcode
-  with no instruction, a privileged instruction outside execution level 0
-  and an illegal level operand take the V60's own exceptions, as on the
-  chip; MAME has none of those exceptions. Not implemented: floating
-  point, the memory-management table instructions and a few string forms
-  the manual does not fully define. The core stops if a program runs one.
+  with no instruction, a privileged instruction outside execution level 0,
+  an addressing mode the manual's tables rule out for an operand (an
+  immediate destination, a register where an address is needed, an
+  encoding with no mode assigned) and an operand value the manual
+  refuses (an illegal level, a bit offset over 31, a bit field longer
+  than 32 bits or running past its fourth byte, a privileged register
+  number over 31) take the V60's own exceptions, as on the chip; MAME
+  has none of those exceptions. The string instructions that use a fill
+  or stop character and the downward bit searches are in as well; where
+  the manual leaves a detail open (which way a pointer is left, how the
+  flags read at a stop character) the choice made is recorded, and MAME
+  differs from the manual on most of them. A downward string move of
+  two different lengths takes each string from its own tail, as the
+  manual says, where MAME moves the head elements; every such move the
+  games make has equal lengths. Not implemented: floating point and the
+  memory-management table instructions. The core stops if a program
+  runs one.
   No game here is known to.
 - **Interval timers** load and start on every write, a zero count included,
   as the hardware notes describe (MAME ignores a zero count). Only Air
@@ -379,6 +391,21 @@ Things you may notice, or may want to know:
   leaves those edges sharp rather than guess. The notes also say one
   mixer bit, which most games set, brightens the picture slightly. That
   is not applied either, because the amount is not known.
+- **Solid tilemap backgrounds.** Colour 0 of a tile is normally
+  see-through. A video register has one bit per scrolling layer that makes
+  it solid instead; Dragon Ball Z's skies, Rad Rally's course select and
+  Dark Edge's backgrounds are drawn that way. MAME does not draw it. The
+  core makes colour 0 solid only in tiles that also carry a flag in their
+  own tilemap entry, because every solid tile in those three games has it
+  and SegaSonic, which sets the register bits during play with no flagged
+  tile, shows no solid blocks on a real board. What that tile flag does on
+  its own is not documented.
+- **Palette writes in blend mode.** While a game has the video mixer's
+  blend or gradation mode switched on, every colour it writes goes into
+  both halves of the palette memory, as in MAME. SegaSonic tests for that
+  before it builds the sky and trees of its opening chase, and a real
+  board shows them; earlier releases of the core drew a black sky there.
+  What the mixer chip does inside is not documented.
 - **Wait states.** Games program the bus controller's wait-state table, one
   setting per megabyte of the main CPU's address space, and the core applies
   it as 3-, 4- or 5-clock bus cycles; MAME ignores the table. How many
@@ -490,6 +517,20 @@ Things you may notice, or may want to know:
   and without that copy the game never leaves its first, empty screen.
   The core does the copy as MAME does, as part of the command write, and
   always reads ready; how long the real module takes is not known.
+- **Dragon Ball Z's settings.** The game reads its settings chip (a 93C46
+  serial EEPROM) with an address one bit too long, so half of every read
+  reaches the chip as an erase command followed by more clocks. A chip
+  that carried those out would lose a third of the settings right after
+  every save, and the game would find them damaged and start from its
+  defaults at every power-on, which is what it does in MAME. The core's
+  EEPROM drops a write or erase command that is followed by another clock
+  before chip select falls: National's data sheets for the part tell the
+  host to lower chip select before the next clock, and ROHM's sheet for a
+  larger part of the family describes the cancel. ROHM's sheet for the
+  closest relative of the board's own chip says the opposite, and the
+  chip itself has not been measured, so this rests on the game: with the
+  rule its settings survive a power cycle. No other game sends such a
+  command.
 - **F1 Exhaust Note's seat.** The twin cabinet's two boards share a small
   RAM on a bridge board, and a signal tells each board which seat it is.
   The core is the first seat with the bridge board fitted and nobody on

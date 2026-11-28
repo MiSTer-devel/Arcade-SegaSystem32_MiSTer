@@ -21,6 +21,8 @@ module v60_ldec (
     output logic [1:0]   opsize2,
     output logic [4:0]   am1_len,    // first AM field length (F1/F2/F3/F7)
     output logic [4:0]   am2_len,    // second AM field length (F2/F7)
+    output logic [1:0]   am1_cls,    // class of the first AM field (am_cls)
+    output logic [1:0]   am2_cls,    // class of the second AM field
     output logic         valid       // 0 = unhandled/illegal encoding
 );
 
@@ -107,6 +109,39 @@ module v60_ldec (
         end
     endfunction
 
+    // Class of an addressing-mode field, from its mode byte, its m bit
+    // and (indexed forms) the byte after it: 0 a memory mode, 1 register,
+    // 2 immediate or immediate quick, 3 an encoding with no mode assigned
+    // (the cases am_len sizes as 0, but for the sized immediate of a
+    // doubleword operand, which is an immediate). The sequencer holds
+    // these against the manual's per-instruction addressing tables
+    // (v60_amtab) for the Reserved / Illegal Addressing Mode exceptions.
+    function automatic logic [1:0] am_cls (
+        input logic [7:0] mod,
+        input logic [7:0] nxt,
+        input logic       m
+    );
+        begin
+            am_cls = 2'd0;
+            if (m) begin
+                if (mod[7:5] == 3'd3)
+                    am_cls = 2'd1;                   // Rn
+                else if (mod[7:5] == 3'd7)
+                    am_cls = 2'd3;
+                else if (mod[7:5] == 3'd6 && nxt[7:5] == 3'd7
+                         && !(nxt[4] && !nxt[2]))
+                    am_cls = 2'd3;                   // indexed, base 7:
+                                                     // only 16-19, 24-27
+            end else if (mod[7:5] == 3'd7) begin
+                if (!mod[4] || mod[4:0] == 5'd20)
+                    am_cls = 2'd2;                   // quick / immediate
+                else if (mod[4:0] == 5'd21 || mod[4:0] == 5'd22 ||
+                         mod[4:0] == 5'd23 || mod[4:0] == 5'd31)
+                    am_cls = 2'd3;
+            end
+        end
+    endfunction
+
     logic [7:0]  b0, b1;
     logic [7:0]  ent;
     logic [3:0]  ft;
@@ -161,14 +196,18 @@ module v60_ldec (
         sh2  = 176'd0;
         length = 6'd1;
         valid  = 1'b1;
+        am1_cls = 2'd0;
+        am2_cls = 2'd0;
 
         unique case (ft)
             4'd0: begin                                    // F1
                 l1 = am_len(w1, b1[6], s1);
+                am1_cls = am_cls(w1[79:72], w1[71:64], b1[6]);
                 length = 6'd2 + 6'(l1);
             end
             4'd1, 4'd8, 4'd9, 4'd10: begin                 // F2 / F7a/b/c
                 l1 = am_len(w1, b1[6], s1);
+                am1_cls = am_cls(w1[79:72], w1[71:64], b1[6]);
                 // second AM position: F2 at 2+l1; F7a/F7b at 3+l1 (skips
                 // the string-length/extension byte); F7c at 2+l1, its one
                 // extension byte following both AMs (MAME
@@ -178,6 +217,7 @@ module v60_ldec (
                                                  : (6'd3 + 6'(l1));
                 sh2 = bytes_in << ({4'b0, p2} * 8);        // window at byte p2
                 l2 = am_len(sh2[175:96], b1[5], s2);
+                am2_cls = am_cls(sh2[175:168], sh2[167:160], b1[5]);
                 unique case (ft)
                     4'd1:    length = 6'd2 + 6'(l1) + 6'(l2);
                     4'd8:    length = 6'd4 + 6'(l1) + 6'(l2);
@@ -186,6 +226,7 @@ module v60_ldec (
             end
             4'd3: begin                                    // F3
                 l1 = am_len(w1f3, b0[0], s1);
+                am1_cls = am_cls(w1f3[79:72], w1f3[71:64], b0[0]);
                 length = 6'd1 + 6'(l1);
             end
             4'd4: length = 6'd2;                           // F4a

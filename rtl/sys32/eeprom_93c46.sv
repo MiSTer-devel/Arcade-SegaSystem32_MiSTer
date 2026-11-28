@@ -18,15 +18,39 @@
 //   self-timed programming cycle starts at the CS FALLING edge
 //   (datasheet tCSL); while it runs (~2 ms here: 2^17 clk at 64.43 MHz,
 //   datasheet tPR typ 2 ms) a re-raised CS reads DO=0 (busy), then
-//   DO=1 (ready). Start bits are ignored while busy or while an op
-//   is latched awaiting its CS frame — one op per CS frame.
+//   DO=1 (ready). Start bits are ignored while busy (and a clock while
+//   an op is latched cancels the op, below: one op per CS frame). Once
+//   the part is READY a start bit is taken, also in the CS frame that was
+//   opened to watch the status (ROHM BR93L46-W data sheet, READY / BUSY
+//   status display: "Command input in BUSY area is cancelled, but command
+//   input in READY area is accepted"; hence its rule to keep DI low while
+//   the status is watched). MAME's eepromser.cpp does the same. Until
+//   2026-11-23 this model refused every command in such a frame
+//   (OPEN-QUESTIONS Q76).
 //   Program ops are accepted only under EWEN (ew_en), gated at latch.
+//   A latched op is CANCELLED by a further SCLK rising edge with CS still
+//   high (2026-11-23, OPEN-QUESTIONS Q76; a hypothesis, the board part's
+//   own sheet is not to hand): National's NM93C46 / NM93CS46 sheets
+//   require that "CS must be brought low before the next rising edge of
+//   the SK clock. This falling edge of the CS initiates the self-timed
+//   programming cycle", and ROHM's BR93L86-W cancels after one more
+//   clock (its BR93L46-W does not). Dragon Ball Z decides it: it reads
+//   "words" 40h-7Fh, which a 93C46 decodes as ERASE 00h-3Fh, each followed
+//   by 18 clocks with CS high, also right after it has enabled writes and
+//   saved. Were those erases carried out the game would wipe its own
+//   settings after every save and start from defaults at every power-on,
+//   which is what it does in MAME.
 //
 // Contents load via init_wen / init_addr / init_data (the NVRAM restore
 // in S32.sv) — works under reset
 // and during busy; the registered dump port serves the NVRAM save path.
 
-module eeprom_93c46 (
+module eeprom_93c46 #(
+    // the self-timed programming cycle in clk (below); a parameter so
+    // that sim/eeprom_93c46/replay.sv can follow a MAME pin log, whose
+    // cycle is shorter
+    parameter int BUSY_CYCLES = 1 << 17
+) (
     input  logic        clk,        // system clock (oversamples SCLK)
     input  logic        rst,
     input  logic        cs,
@@ -90,7 +114,8 @@ module eeprom_93c46 (
         dump_data <= mem[dump_addr];
 
     typedef enum logic [2:0] {
-        E_IDLE, E_CMD, E_READ, E_WRITE, E_WRALD
+        E_IDLE, E_CMD, E_READ, E_WRITE, E_WRALD,
+        E_VOID          // a cancelled program op: nothing more until CS falls
     } est_e;
     est_e est;
 
@@ -102,10 +127,8 @@ module eeprom_93c46 (
 
     // self-timed programming cycle: 2^17 clk at 64.43 MHz ~= 2.03 ms
     // (BR93C46 tPR typ 2 ms, max 10; the game only polls DO for ready)
-    localparam int BUSY_CYCLES = 1 << 17;
     logic [17:0] busy_cnt;
     wire         busy = (busy_cnt != 18'd0);
-    logic        stat_frame;     // this CS frame is a READY/BUSY status poll
     logic        busy_q;            // for the ready edge at the end of the block
 
     logic        sclk_q, cs_q;
@@ -156,18 +179,12 @@ module eeprom_93c46 (
             if (busy_cnt == 18'd1 && cs)
                 do_out <= 1'b1;         // ready flag once polled
         end
-        // A CS rise while a programming cycle is running opens a STATUS frame.
-        // A real BR93C46 stays in READY/BUSY status until CS goes low; it does
-        // NOT accept a command in that frame.
-        if (cs && !cs_q && busy) stat_frame <= 1'b1;
-
         if (rst) begin
             est <= E_IDLE;
             do_out <= 1'b1;
             ew_en <= 1'b0;
             op_pend <= OP_NONE;
             busy_cnt <= 18'd0;
-            stat_frame <= 1'b0;
             // abort an in-flight sweep with the cycle it belongs to: this
             // branch already clears busy_cnt, so leaving sw_run set would
             // write the array while the device reports NOT busy. It also
@@ -178,7 +195,6 @@ module eeprom_93c46 (
             est <= E_IDLE;
             do_out <= 1'b1;
             cmd_cnt <= 4'd0;
-            stat_frame <= 1'b0;     // CS low ends the status frame
             // CS falling edge starts the latched self-timed cycle
             if (op_pend != OP_NONE && !busy) begin
                 // every op is a sweep: single-word ops sweep one address,
@@ -200,12 +216,15 @@ module eeprom_93c46 (
         end else if (sclk_rise) begin
             if (busy) begin
                 do_out <= 1'b0;         // busy poll: DO low until ready
-            end else if (!stat_frame) begin
+            end else begin
                 unique case (est)
                     E_IDLE: begin
-                        // one op per CS frame: ignore start bits while
-                        // an op is latched awaiting its commit frame
-                        if (di && op_pend == OP_NONE) begin
+                        // a clock after a program op's last bit, CS still
+                        // high: the op is cancelled (header)
+                        if (op_pend != OP_NONE) begin
+                            op_pend <= OP_NONE;
+                            est <= E_VOID;
+                        end else if (di) begin
                             est <= E_CMD;
                             cmd_cnt <= 4'd0;
                             cmd <= 9'd0;
@@ -291,6 +310,7 @@ module eeprom_93c46 (
                             do_out <= 1'b1;
                         end
                     end
+                    E_VOID: ;
                     default: est <= E_IDLE;
                 endcase
             end

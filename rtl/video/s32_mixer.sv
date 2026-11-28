@@ -74,7 +74,11 @@ module s32_mixer (
 
     // sprite group modes 0-3 ($4C[3:2] = 0): the sprite engine takes
     // pixel bit 15 from the sprite's word 7 (see "sprite grouping")
-    output logic        spr_grp_w7
+    output logic        spr_grp_w7,
+
+    // $4E bit 7 or bit 11 set: a CPU write to a palette entry lands in
+    // both halves of palette RAM (s32_video "palette write to both halves")
+    output logic        pal_both
 );
 
     // ------------------------------------------------------ register file
@@ -98,6 +102,16 @@ module s32_mixer (
     logic [2:0] blendfactor;
     assign blendenable = r4e[11];
     assign blendfactor = r4e[10:8];
+    // A core reset leaves the register file as it was (a game load on the
+    // MiSTer does not reconfigure the FPGA), and this bit redirects CPU
+    // writes, so a set bit left by the last game would spoil the next
+    // one's first palette. It takes effect once the running game has
+    // written $4E itself.
+    logic r4e_seen;
+    always_ff @(posedge clk)
+        if (rst) r4e_seen <= 1'b0;
+        else if (reg_we && reg_addr == 6'h27) r4e_seen <= 1'b1;
+    assign pal_both    = r4e_seen && (r4e[11] | r4e[7]);
 
     // color offset sets A/B (sext-6 each), set 2 = zero (grayscale stub)
     logic signed [5:0] roffs [0:2][0:2];

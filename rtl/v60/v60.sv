@@ -258,11 +258,12 @@ module v60 (
     logic [1:0] f_s1, f_s2;
     logic [4:0] f_am1l, f_am2l;
     logic       f_valid;
+    logic [1:0] f_cls1, f_cls2;
 
     v60_ldec u_ldec (
         .bytes_in(fetch_bytes), .length(f_ilen), .ftype(f_ftype),
         .opsize1(f_s1), .opsize2(f_s2), .am1_len(f_am1l), .am2_len(f_am2l),
-        .valid(f_valid)
+        .am1_cls(f_cls1), .am2_cls(f_cls2), .valid(f_valid)
     );
     assign fetch_len = f_ilen;
 
@@ -272,6 +273,7 @@ module v60 (
     logic [1:0] s1, s2;
     logic [4:0] am1l, am2l;
     logic       ldec_valid;
+    logic [1:0] am1c, am2c;       // AM field classes (v60_ldec am_cls)
 
     logic [7:0] b0, b1;
     assign b0 = iw[175:168];
@@ -399,8 +401,9 @@ module v60 (
         tk_psel = (slot == 6'd0) ? 5'd8 : {1'b0, slot[3:0]};   // TKCW, L0SP..L3SP
     endfunction
     // ldpr/stpr register ID: a word operand, legal range 0..31 (STPR p.7-103:
-    // Illegal Data Field outside it; the exception is not modelled, so such
-    // an ID selects the unassigned 31: reads 0, a load is dropped)
+    // Illegal Data Field outside it, raised by idf_exec since 2026-11-23, so
+    // the instruction never runs with such an ID; the select still maps it
+    // to the unassigned 31, which reads 0 and drops a load)
     function automatic logic [4:0] preg_id (input logic [31:0] v);
         preg_id = (|v[31:5]) ? 5'd31 : v[4:0];
     endfunction
@@ -477,7 +480,13 @@ module v60 (
     assign is_bf_cmp = (exec_q >= 8'd109) && (exec_q <= 8'd111);
     assign is_bf_ext = ((exec_q >= 8'd67) && (exec_q <= 8'd69)) || is_bf_cmp;
     assign is_bf_ins = (exec_q == 8'd70) || (exec_q == 8'd71);
-    assign is_sb     = (exec_q == 8'd72) || (exec_q == 8'd73);
+    assign is_sb     = (exec_q == 8'd72) || (exec_q == 8'd73) ||
+                       (exec_q == 8'd121) || (exec_q == 8'd122);
+    // sch0bsd / sch1bsd (121/122): the search from the string's last bit
+    // downward; sch1bs* look for a one
+    logic sb_down, sb_one;
+    assign sb_down = (exec_q == 8'd121) || (exec_q == 8'd122);
+    assign sb_one  = (exec_q == 8'd73) || (exec_q == 8'd122);
     assign is_dc     = (exec_q >= 8'd74) && (exec_q <= 8'd76);
     // which operand is resolved in bit-addressing mode
     logic bit_op1, bit_op2, ea_bitmode, ea_bitfield;
@@ -611,6 +620,10 @@ module v60 (
               : (w == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF;
     endfunction
 
+    function automatic logic [15:0] wmask16 (input logic [1:0] w);
+        wmask16 = (w == 2'd0) ? 16'h00FF : 16'hFFFF;
+    endfunction
+
     function automatic logic [31:0] sext (input logic [31:0] v,
                                           input logic [1:0] w);
         unique case (w)
@@ -693,11 +706,113 @@ module v60 (
         pswm2 = (op == 8'h4A) ? 32'h0000_FFFF : 32'h00FF_FFFF;
     endfunction
 
-    // in (112) / out (113) run only at level 0 and with a port operand
-    // that has an address (the S_EXEC arm stops the core otherwise)
-    logic io_ok;
-    assign io_ok = (psw[25:24] == 2'd0)
-                && ((exec_q == 8'd112) ? op1_ismem : op2_ismem);
+    // Privileged instructions. The manual lists "Privileged Instruction"
+    // among the exceptions of sixteen instruction pages; the eleven this
+    // core runs are ldpr (p.7-52), stpr (p.7-103), ldtask (p.7-53), sttask
+    // (p.7-104), retis (p.7-87), updpsw.w (p.7-117; updpsw.h, opcode 4A,
+    // is not: it reaches the low halfword only), halt (p.7-46), in
+    // (p.7-47), out (p.7-78), clrtlb and clrtlba (p.7-20, 7-21). The other
+    // five (getate, getpte, getra, update, updpte) the core does not have.
+    // "A privileged instruction exception will occur if an attempt is made
+    // to execute a privileged instruction at an execution level other than
+    // level 0" (p.8-7), and the instruction exceptions are "detected
+    // before the instruction executes": the test is made on the opcode, in
+    // the decode step, and the operands are not evaluated, so that no
+    // operand is read and no [Rn+] / [-Rn] register moves. (That the chip
+    // tests before it evaluates the operands is the reading of "before the
+    // instruction executes"; the manual gives no bus trace.) MAME checks
+    // privilege nowhere.
+    function automatic logic is_privop (input logic [7:0] ex,
+                                        input logic [7:0] op);
+        is_privop = (ex == 8'd29)  || (ex == 8'd30)      // ldpr, stpr
+                 || (ex == 8'd78)  || (ex == 8'd79)      // ldtask, sttask
+                 || (ex == 8'd46)                        // retis
+                 || (ex == 8'd43 && op != 8'h4A)         // updpsw.w
+                 || (ex == 8'd44)                        // halt
+                 || (ex == 8'd112) || (ex == 8'd113)     // in, out
+                 || (ex == 8'd116);                      // clrtlb, clrtlba
+    endfunction
+
+    // Addressing-mode exceptions (2026-11-23). Every instruction page of
+    // the manual has an Addressing Modes table that marks, per operand,
+    // each mode valid, X "Illegal Addressing Mode" or a triangle
+    // "Reserved Addressing Mode"; v60_amtab is those tables by exec id
+    // (docs/v60_amtab.json, generated into v60_optab.svh). An operand's
+    // class is its register field's (a register) or its AM field's
+    // (v60_ldec am_cls); an encoding with no mode assigned is reserved
+    // whatever the instruction ("Reserved opcode exceptions occur when an
+    // attempt is made to use a reserved addressing mode", p.8-7).
+    // Exceptions #18 (code 1200h) and #19 (1300h), Table 8-1. Like the
+    // privilege test they are decided on the instruction's bytes in the
+    // decode step and raised at the head of S_EXEC with no operand
+    // evaluated ("detected before the instruction executes"). Readings,
+    // not quotations: the order (reserved opcode, privilege, reserved
+    // mode, illegal mode) and that a reserved mode in either operand
+    // comes before an illegal one. Until now the core computed on with an
+    // illegal mode and stopped on a reserved one. MAME has neither
+    // exception.
+    localparam logic [1:0] AC_MEM = 2'd0, AC_REG = 2'd1,
+                           AC_IMM = 2'd2, AC_RSV = 2'd3;
+    function automatic logic [1:0] am_bad (input logic [1:0] c,
+                                           input logic [4:0] t);
+        // {reserved, illegal}; t = {rx, mb, ib, ma, ia} of v60_amtab
+        unique case (c)
+            AC_REG:  am_bad = {1'b0, t[4]};
+            AC_MEM:  am_bad = {t[3] & t[1], t[3] & ~t[1]};
+            AC_IMM:  am_bad = {t[2] & t[0], t[2] & ~t[0]};
+            default: am_bad = 2'b10;
+        endcase
+    endfunction
+    logic [9:0] dec_amt;
+    logic [1:0] dec_bad1, dec_bad2;
+    logic       dec_rsv, dec_ill;
+    always_comb begin
+        dec_amt  = v60_amtab(execop);
+        dec_bad1 = 2'b00; dec_bad2 = 2'b00;
+        unique case (ftype)
+            4'd0: begin                       // F1: one AM, one register
+                dec_bad1 = am_bad(b1[5] ? am1c : AC_REG, dec_amt[9:5]);
+                dec_bad2 = am_bad(b1[5] ? AC_REG : am1c, dec_amt[4:0]);
+            end
+            4'd1, 4'd8, 4'd9, 4'd10: begin    // F2 / F7 family
+                dec_bad1 = am_bad(am1c, dec_amt[9:5]);
+                dec_bad2 = am_bad(am2c, dec_amt[4:0]);
+            end
+            4'd3: dec_bad1 = am_bad(am1c, dec_amt[9:5]);    // F3
+            default: ;
+        endcase
+        dec_rsv = dec_bad1[1] | dec_bad2[1];
+        dec_ill = dec_bad1[0] | dec_bad2[0];
+    end
+    // S_EXEC raises an instruction exception decided in S_DECODE: number
+    // xcp_dn (0 reserved opcode, 1 privileged, 2 reserved addressing
+    // mode, 3 illegal addressing mode), code 1000h + 100h * n. A register
+    // and not a recomputation, so that the step's bus requests are
+    // withheld one gate from a flop.
+    logic       xcp_dq;
+    logic [1:0] xcp_dn;
+    // Illegal Data Field (#20, code 1400h) where the manual puts the
+    // condition on an operand's VALUE, so it is known only once the
+    // operands are in (S_EXEC; chlvl and chka* test theirs in their arms):
+    //   test1 / set1 / clr1 / not1 (p.7-113, 7-99, 7-20, 7-75): "An Illegal
+    //     Data Field exception occurs if the bit offset is outside the
+    //     range 0 to 31", on all four pages and for a register and a
+    //     memory base alike. Until 2026-11-23 the core took the offset's
+    //     low five bits (MAME shifts by the whole value, which an x86 host
+    //     reduces the same way).
+    //   stpr (p.7-103): "An Illegal Data Field exception will occur if the
+    //     register ID field is not in the range of 0 to 31". ldpr (p.7-52)
+    //     lists the exception and gives no condition; its register ID is
+    //     the one field it has, so it is read the same way (a reading).
+    // Nothing is written: no flag, no destination, no privileged register.
+    // The operands were evaluated, so an autoincrement or autodecrement
+    // among them has stepped its register (as for chlvl; the manual does
+    // not say which side of the step the frame is taken on).
+    // The bit fields' test is in S_BF_LEN and retiu's in S_RETIS2.
+    logic idf_exec;
+    assign idf_exec = (exec_q >= 8'd33 && exec_q <= 8'd36 && (|op1_val[31:5]))
+                   || (exec_q == 8'd30 && (|op1_val[31:5]))
+                   || (exec_q == 8'd29 && (|op2_val[31:5]));
 
     // exec classification
     logic is_alu, is_shift, is_md, is_bcc, is_dbcc;
@@ -730,6 +845,7 @@ module v60 (
                                                  // dwords by S_MOVD_RD/RD2
         (exec_q == 8'd61) ||                     // cmpc: src string address
         (exec_q == 8'd62) ||                     // movcfu: src string address
+        (exec_q >= 8'd117 && exec_q <= 8'd120) || // movcs/movcfd/cmpcf/cmpcs
         (exec_q == 8'd63) ||                     // call: target address (op2,
                                                  // the arg list, is address-
                                                  // only via !op2_need_val)
@@ -955,6 +1071,11 @@ module v60 (
     logic        str_fill;            // movcfu: up-copy, then fill the rest
                                       // of dst with R26 (S_STR_FILL)
     logic [31:0] str_c1;              // cmpc: src element awaiting its dst
+    logic        str_stop;            // movcs / cmpcs: R26 is a stop character
+    logic [15:0] str_ch;              // R26's element (the fill or stop
+                                      // character), taken at S_STR_SETUP
+    logic        str_e1, str_e2;      // cmpcf: the src / dst string is used
+                                      // up, the fill character stands in
     logic        str_search;          // scan polarity: 0 = skip (stop on !=),
                                       // 1 = search (stop on ==)  [schcu]
     logic        str_down;            // scan from the tail (skpcd)
@@ -964,6 +1085,19 @@ module v60 (
     logic [31:0] str_dest;            // min(len1,len2) for copies
     logic [31:0] str_elem;            // element size in bytes
     logic [7:0]  ext1_b, ext2_b;      // F7a length extension bytes
+    logic        str_cf;              // cmpcf
+    assign str_cf = (str_mode == 2'd3) && str_fill;
+    // the walk's length: the shorter string's, cmpcf the longer's
+    logic [31:0] str_lim;
+    assign str_lim = ((str_len2 < str_cnt) ^ str_cf) ? str_len2 : str_cnt;
+    // S_STR_CMP: the dst element (cmpcf: or the fill character), and
+    // cmpcs's "stop character in either element"
+    logic [31:0] cmp_c2;
+    logic        cmp_sd;
+    assign cmp_c2 = (str_cf && str_e2) ? {16'd0, str_ch}
+                                       : mem_rdata & wmask(s2_q);
+    assign cmp_sd = str_stop && (str_c1[15:0] == str_ch ||
+                                 cmp_c2[15:0] == str_ch);
 
     // bit-string (movbsu/movbsd) working registers. Each operand resolves to
     // a byte base (op1/op2_ea_q) plus a signed bit offset (bs_off1/2); the
@@ -1012,17 +1146,40 @@ module v60 (
                | ((bf_src & bf_mask) << bs_sb);
     end
 
-    // element addresses per mode (down-copy and the downward scan walk
-    // high-to-low; a scan's str_dest is its length)
-    logic [31:0] str_a1, str_a2;
+    // element addresses per mode. The down-copy and the downward scan
+    // walk high-to-low, each string from its own tail: MOVC p.7-56,
+    // "Character string transfers are initiated ... from the tail end of
+    // the strings in the address decrement mode. The number of characters
+    // copied is the minimum of the source and the destination string
+    // lengths", and R28 / R27 end one element below the last one moved
+    // (S_STR_END1/END2). Until 2026-11-23 a down-copy with two different
+    // lengths moved the HEAD min(slen, dlen) elements of both strings, as
+    // MAME's opMOVSTRDB/DH do, while leaving R28 / R27 as a move from the
+    // tails does (MAME's own formulas); with equal lengths, the only case
+    // a game is seen to run, the two are the same (OPEN-QUESTIONS Q68).
+    //
+    // An element is one byte or two, so an index times the size is a shift
+    // (str_x). Written as `index * str_elem` until 2026-11-23, which
+    // synthesis built as 32-bit products in DSP blocks.
+    function automatic logic [31:0] str_x (input logic [31:0] v);
+        str_x = str_elem[1] ? {v[30:0], 1'b0} : v;
+    endfunction
+    // One index and one adder a string. The index is str_i, except
+    //   - R28 after a fill (movcfu / movcfd, S_STR_END1): where the move
+    //     ended, str_dest; str_i has run on through the fill;
+    //   - cmpcf: a used-up string is not read any more, and its pointer
+    //     ends just past its last element, at its own length.
+    // So the same two addresses serve the walk and R28 / R27 at its end.
+    logic [31:0] str_j1, str_j2, str_a1, str_a2;
     always_comb begin
-        if (str_mode == 2'd1 || str_down) begin
-            str_a1 = str_base1 + (str_dest - 32'd1 - str_i) * str_elem;
-            str_a2 = str_base2 + (str_dest - 32'd1 - str_i) * str_elem;
-        end else begin
-            str_a1 = str_base1 + str_i * str_elem;
-            str_a2 = str_base2 + str_i * str_elem;
-        end
+        str_j1 = (state == S_STR_END1 && str_fill && !str_mode[1])
+                 ? str_dest
+               : (str_cf && str_e1) ? str_cnt : str_i;
+        str_j2 = (str_cf && str_e2) ? str_len2 : str_i;
+        str_a1 = str_base1 + str_x((str_mode == 2'd1 || str_down)
+                                   ? str_cnt - 32'd1 - str_j1 : str_j1);
+        str_a2 = str_base2 + str_x((str_mode == 2'd1)
+                                   ? str_len2 - 32'd1 - str_j2 : str_j2);
     end
 
     // branch displacement (F4a/F4b at byte 1); F6 disp16 at byte 2
@@ -1144,12 +1301,13 @@ module v60 (
                 if (exec_q == 8'd114) ra_a = ext3_b[4:0];   // cvtd.pz: the
                                                     // pattern's register
                 // in / out: one access in the I/O space, at the port
-                // operand's address (the clocked arm has the conditions)
-                if (exec_q == 8'd112 && io_ok) begin
+                // operand's address (withheld below when the step raises
+                // an exception)
+                if (exec_q == 8'd112) begin
                     mem_re = 1'b1; mem_io = 1'b1;
                     mem_addr = op1_ea_q; mem_size = 3'(1 << s1_q);
                 end
-                if (exec_q == 8'd113 && io_ok) begin
+                if (exec_q == 8'd113) begin
                     mem_we = 1'b1; mem_io = 1'b1;
                     mem_addr = op2_ea_q; mem_size = 3'(1 << s2_q);
                     mem_wdata = op1_val;
@@ -1182,6 +1340,12 @@ module v60 (
                     // divx/divux memory form: read dividend low dword;
                     // mulx/mulux: the multiplicand word
                     mem_re = 1'b1; mem_addr = op2_ea_q; mem_size = 3'd4;
+                end
+                // the step raises an instruction exception decided in
+                // S_DECODE: no operand was evaluated and nothing of the
+                // instruction reaches the bus
+                if (xcp_dq) begin
+                    mem_re = 1'b0; mem_we = 1'b0; mem_io = 1'b0;
                 end
             end
             S_DVX_RD: begin
@@ -1291,8 +1455,11 @@ module v60 (
             end
             S_STR_LEN1: if (ext1_b[7]) ra_a = ext1_b[4:0];
             S_STR_LEN2: if (ext2_b[7]) ra_a = ext2_b[4:0];
+            S_STR_SETUP: ra_a = 5'd26;              // fill / stop character
             S_STR_RD: begin
-                mem_re = 1'b1; mem_addr = str_a1;
+                // cmpcf past the end of the src string: no read, the fill
+                // character is compared (S_STR_WR)
+                mem_re = !(str_cf && str_e1); mem_addr = str_a1;
                 mem_size = str_elem[2:0];
             end
             S_STR_WR: begin
@@ -1302,7 +1469,7 @@ module v60 (
                 end
             end
             S_STR_RD2: begin                        // cmpc: dst element
-                mem_re = 1'b1; mem_addr = str_a2;
+                mem_re = !(str_cf && str_e2); mem_addr = str_a2;
                 mem_size = str_elem[2:0];
             end
             S_STR_FILL: begin                       // movcfu: dst[i] = R26
@@ -1467,6 +1634,7 @@ module v60 (
                         s1 <= f_s1;       s2 <= f_s2;
                         am1l <= f_am1l;   am2l <= f_am2l;
                         ldec_valid <= f_valid;
+                        am1c <= f_cls1;   am2c <= f_cls2;
                         state <= S_DECODE;
                     end
                 end
@@ -1499,6 +1667,7 @@ module v60 (
                     op1_isreg <= 1'b0; op2_isreg <= 1'b0;
                     op1_ismem <= 1'b0; op2_ismem <= 1'b0;
                     bf_done <= 1'b0;
+                    xcp_dq <= 1'b0;
                     if (execop == 8'hFF) begin
                         // an opcode with no instruction assigned (the
                         // tables' UNHANDLED entries): Reserved
@@ -1511,11 +1680,32 @@ module v60 (
                         // periods into the register file because no
                         // strobe of the file is set in the step exec_q
                         // loads. Keep it so.
+                        xcp_dq <= 1'b1; xcp_dn <= 2'd0;
                         state <= S_EXEC;
-                    end else if (!ldec_valid || execop == 8'hFD) begin
+                    end else if (is_privop(execop, b0)
+                                 && psw[25:24] != 2'd0) begin
+                        // a privileged instruction at a level other than
+                        // 0: Privileged Instruction, raised from S_EXEC
+                        // as the reserved one is (no register-file
+                        // strobe in this step) and with the operands
+                        // left unevaluated (is_privop).
+                        xcp_dq <= 1'b1; xcp_dn <= 2'd1;
+                        state <= S_EXEC;
+                    end else if (execop == 8'hFD) begin
                         // an instruction the chip has and this core does
-                        // not (exec code FD), or an operand encoding the
-                        // length decoder cannot size: stop, loudly
+                        // not: stop, loudly
+                        trap <= 1'b1; trap_op <= execop; state <= S_TRAP;
+                    end else if (dec_rsv || dec_ill) begin
+                        // Reserved / Illegal Addressing Mode (dec_rsv
+                        // above), raised from S_EXEC like the two before
+                        xcp_dq <= 1'b1;
+                        xcp_dn <= dec_rsv ? 2'd2 : 2'd3;
+                        state <= S_EXEC;
+                    end else if (!ldec_valid) begin
+                        // an operand the length decoder cannot size and
+                        // the test above did not class: none is known
+                        // (every am_len 0 is a reserved mode or the
+                        // doubleword immediate the tables rule out)
                         trap <= 1'b1; trap_op <= execop; state <= S_TRAP;
                     end else if (execop == 8'd39 || execop == 8'd40) begin
                         state <= S_OP1_EA;          // pushm/popm: mask op
@@ -1642,7 +1832,14 @@ module v60 (
 
                 // --------------------------------------------- execute
                 S_EXEC: begin
-                    if (is_bcc) begin
+                    if (xcp_dq) begin
+                        // an instruction exception decided in S_DECODE,
+                        // which came straight here: #16 + n, code
+                        // 1000h + 100h * n (Table 8-1 p.8-19)
+                        ins_xcp({1'b0, xcp_dn}, {6'b000100, xcp_dn, 8'h00});
+                    end else if (idf_exec) begin
+                        ins_xcp(3'd4, 16'h1400);    // Illegal Data Field
+                    end else if (is_bcc) begin
                         pc <= cond(b0[3:0], psw[3:0])
                             ? pc + disp_f4 : next_seq_pc;
                         pc_jump <= cond(b0[3:0], psw[3:0]);
@@ -1761,7 +1958,8 @@ module v60 (
                                 pc <= next_seq_pc; state <= S_FETCH;
                             end
                             8'd50, 8'd51, 8'd52, 8'd55, 8'd61, 8'd62,
-                            8'd64, 8'd93: begin
+                            8'd64, 8'd93, 8'd117, 8'd118, 8'd119,
+                            8'd120: begin
                                 // movcu/movcd/skpcu/schcu — schcu (55) is
                                 // the skip scan with inverted match
                                 // polarity (stop on ==, not !=); identical
@@ -1777,22 +1975,42 @@ module v60 (
                                 // schcd (93, manual p.7-96 SCHC: "from the
                                 // tail in the address decrement mode") is
                                 // both: schcu's polarity on skpcd's order.
+                                // The forms with R26 (2026-11-23, no game
+                                // runs one; OPEN-QUESTIONS Q68):
+                                // movcs (117, MOVCS p.7-58) is movcu that
+                                // stops behind the stop character;
+                                // movcfd (118, MOVCF p.7-57) is movcd plus
+                                // the fill phase;
+                                // cmpcf (119, CMPCF p.7-25) is cmpc to the
+                                // end of the LONGER string, the fill
+                                // character standing in for the shorter;
+                                // cmpcs (120, CMPCS p.7-26) is cmpc that
+                                // also stops at the stop character.
                                 str_mode <= (exec_q == 8'd50 ||
-                                             exec_q == 8'd62) ? 2'd0
-                                          : (exec_q == 8'd51) ? 2'd1
-                                          : (exec_q == 8'd61) ? 2'd3 : 2'd2;
+                                             exec_q == 8'd62 ||
+                                             exec_q == 8'd117) ? 2'd0
+                                          : (exec_q == 8'd51 ||
+                                             exec_q == 8'd118) ? 2'd1
+                                          : (exec_q == 8'd61 ||
+                                             exec_q == 8'd119 ||
+                                             exec_q == 8'd120) ? 2'd3 : 2'd2;
+                                str_stop <= (exec_q == 8'd117 ||
+                                             exec_q == 8'd120);
                                 str_search <= (exec_q == 8'd55 ||
                                                exec_q == 8'd93);
                                 str_down <= (exec_q == 8'd64 ||
                                              exec_q == 8'd93);
-                                str_fill <= (exec_q == 8'd62);
+                                str_fill <= (exec_q == 8'd62 ||
+                                             exec_q == 8'd118 ||
+                                             exec_q == 8'd119);
                                 str_base1 <= op1_ea_q;
                                 str_base2 <= op2_ea_q;
                                 str_elem <= (s2_q == 2'd1) ? 32'd2 : 32'd1;
                                 str_i <= 32'd0;
                                 state <= S_STR_LEN1;
                                 if (exec_q == 8'd50 || exec_q == 8'd51 ||
-                                    exec_q == 8'd62) begin
+                                    exec_q == 8'd62 || exec_q == 8'd117 ||
+                                    exec_q == 8'd118) begin
                                     // copies: NEC's set-up clocks (dwell
                                     // table at the state declaration)
                                     dw_cnt <= DW_MOVC - 8'd1;
@@ -1923,9 +2141,9 @@ module v60 (
                                 // handler (p.8-26), so the NMI window is
                                 // left as it is. The Illegal Data Field test
                                 // (EL != 0 with IS set, or a return to a
-                                // more privileged level) and the
-                                // asynchronous traps are not modelled, as
-                                // for retis.
+                                // more privileged level) is made on the
+                                // popped PSW in S_RETIS2; the asynchronous
+                                // traps are not modelled, as for retis.
                                 state <= S_RETIS1;
                             end
                             8'd86: begin                // dispose
@@ -1999,13 +2217,9 @@ module v60 (
                                 // there is no buffer for the instruction to
                                 // act on and nothing that could observe one:
                                 // it does nothing. MAME skips both too.
-                                // Privileged: at a level other than 0,
-                                // Privileged Instruction, as for halt.
-                                if (psw[25:24] != 2'd0) begin
-                                    ins_xcp(3'd1, 16'h1100);    // Privileged Instruction
-                                end else begin
-                                    pc <= next_seq_pc; state <= S_FETCH;
-                                end
+                                // Privileged (is_privop; the test is at
+                                // the head of S_EXEC).
+                                pc <= next_seq_pc; state <= S_FETCH;
                             end
                             8'd112, 8'd113: begin       // in / out
                                 // IN (manual p.7-47): dst <- port. OUT
@@ -2025,24 +2239,18 @@ module v60 (
                                 // code of each pair (MAME's table, and the
                                 // uPD70632 data sheet's: IN ends in 0, OUT
                                 // in 1).
-                                // Privileged: at a level other than 0,
-                                // Privileged Instruction (#17). A register
+                                // Privileged (is_privop; the test is at
+                                // the head of S_EXEC). A register
                                 // or immediate port is marked X in both
                                 // pages' addressing tables: Illegal
-                                // Addressing Mode (#19, code 1300h).
-                                if (psw[25:24] != 2'd0) begin
-                                    ins_xcp(3'd1, 16'h1100);    // Privileged Instruction
-                                end else if (!io_ok) begin
-                                    ins_xcp(3'd3, 16'h1300);    // Illegal Addressing Mode
-                                end else if (exec_q == 8'd112)
+                                // Addressing Mode, decided in S_DECODE
+                                // (dec_ill) like every other X.
+                                if (exec_q == 8'd112)
                                     state <= S_POP_RD;  // the data, then S_WB
                                 else begin
                                     pc <= next_seq_pc; state <= S_FETCH;
                                 end
                             end
-                            8'hFF: ins_xcp(3'd0, 16'h1000);  // reserved
-                                                        // opcode, from
-                                                        // S_DECODE
                             8'd108: begin               // chkar/chkaw/chkae
                                 // Check Access Permission (manual p.7-17):
                                 // "When executed in the real mode, the Z
@@ -2152,7 +2360,7 @@ module v60 (
                                 end
                             end
                             8'd67, 8'd68, 8'd69, 8'd70, 8'd71,
-                            8'd72, 8'd73: begin
+                            8'd72, 8'd73, 8'd121, 8'd122: begin
                                 // extbf* / insbf* / sch*bsu (Rad Mobile's
                                 // bit-stream decompressor): S_BF_LEN reads
                                 // blen, then the field or the search.
@@ -2177,22 +2385,16 @@ module v60 (
                                 // moves past the halt now and S_HALT waits;
                                 // S_FETCH then takes the interrupt with that
                                 // PC as the return address. HALT is
-                                // privileged: at EL != 0 it raises the
-                                // Privileged Instruction exception (#17,
-                                // code 1100h; ins_xcp; the core parked
-                                // there until 2026-11-21). MAME skips
+                                // privileged (is_privop; the test is at
+                                // the head of S_EXEC). MAME skips
                                 // halt ("It should wait for an interrupt").
                                 // Reached on these boards through the
                                 // games' exception vectors, which point at
                                 // runs of halt bytes (ga2 SBR 100000 ->
                                 // 1007B8, spidman 9F000 -> 9F6BC):
                                 // docs/spidman-bringup.md section 4.5.
-                                if (psw[25:24] != 2'd0) begin
-                                    ins_xcp(3'd1, 16'h1100);    // Privileged Instruction
-                                end else begin
-                                    pc <= next_seq_pc;
-                                    state <= S_HALT;
-                                end
+                                pc <= next_seq_pc;
+                                state <= S_HALT;
                             end
                             8'd83: begin                // brk
                                 // Breakpoint trap, exception #13 (NEC manual
@@ -2341,6 +2543,9 @@ module v60 (
 
                 S_RETIS1: begin                     // consume popped PC
                     pc <= mem_rdata; pc_jump <= 1'b1;
+                    // retiu's own address, should the popped PSW be
+                    // refused (F3: there is no second operand)
+                    if (exec_q == 8'd92) op2_val <= pc;
                     state <= S_RETIS2;
                 end
                 S_RETIS2: begin                     // consume popped PSW
@@ -2351,6 +2556,24 @@ module v60 (
                         wen <= 1'b1; waddr <= 5'd29;
                         wdata <= mem_rdata;
                         state <= S_RET3;
+                    end else if (exec_q == 8'd92 &&
+                                 ((mem_rdata[28] && mem_rdata[25:24] != 2'd0)
+                                  || mem_rdata[25:24] < psw[25:24])) begin
+                        // retiu (p.7-88): "An Illegal Data Field exception
+                        // will occur if the execution level field in the
+                        // PSW is not 0 and the ISP flag is set or if an
+                        // attempt is made to return to a more privileged
+                        // execution level." The PSW is the one just
+                        // popped: nothing is restored, SP stays, and the
+                        // frame holds retiu's own address. (The prefetch
+                        // unit was sent to the popped PC a step ago; the
+                        // exception's own jump redirects it.) retis's
+                        // page lists the exception without a condition
+                        // and is left alone: at level 0 it cannot return
+                        // to a more privileged level, and nothing says
+                        // the IS test applies to it.
+                        pc <= op2_val;
+                        ins_xcp(3'd4, 16'h1400);
                     end else begin
                         psw_wen <= 1'b1; psw_wdata <= mem_rdata;
                         wen <= 1'b1; waddr <= 5'd31;
@@ -2496,6 +2719,9 @@ module v60 (
                 S_STR_SETUP: begin
                     // latch dest before any read: the down-copy's first
                     // address depends on it
+                    str_ch <= rd_a[15:0] & wmask16(s2_q);   // R26 (comb)
+                    str_e1 <= (str_cnt == 32'd0);
+                    str_e2 <= (str_len2 == 32'd0);
                     if (str_mode == 2'd2) begin
                         str_dest <= str_cnt;
                         if (str_cnt == 32'd0) begin
@@ -2505,15 +2731,22 @@ module v60 (
                         end else
                             state <= S_STR_RD;
                     end else begin
-                        str_dest <= (str_len2 < str_cnt) ? str_len2 : str_cnt;
-                        if (((str_len2 < str_cnt) ? str_len2 : str_cnt)
-                            == 32'd0) begin
+                        // the shorter length, or cmpcf's longer one
+                        str_dest <= str_lim;
+                        if (str_lim == 32'd0) begin
                             if (str_mode == 2'd3) begin
                                 // cmpc with an empty string has "reached the
-                                // end": S = src longer, Z = equal length
+                                // end": S = src longer, Z = equal length;
+                                // cmpcs has not met its stop character
                                 flags_wen <= 1'b1;
-                                flags_wdata <= {psw[3:2], str_cnt > str_len2,
+                                flags_wdata <= {str_stop | psw[3], psw[2],
+                                                str_cnt > str_len2,
                                                 str_cnt == str_len2};
+                            end else if (str_stop) begin
+                                // movcs, nothing to move: no stop
+                                // character found, CY = 1
+                                flags_wen <= 1'b1;
+                                flags_wdata <= {1'b1, psw[2:0]};
                             end
                             // movcfu with nothing to copy can still have
                             // a whole dst to fill (svf's boot RAM clear is
@@ -2545,7 +2778,8 @@ module v60 (
                         end
                     end else if (str_mode == 2'd3) begin
                         // cmpc: hold the src element, fetch the dst one
-                        str_c1 <= mem_rdata & wmask(s2_q);
+                        str_c1 <= (str_cf && str_e1) ? {16'd0, str_ch}
+                                                     : mem_rdata & wmask(s2_q);
                         state <= S_STR_RD2;
                     end else begin
                         // copy: write happened combinationally this cycle
@@ -2553,6 +2787,28 @@ module v60 (
                         state <= (str_i + 32'd1 != str_dest) ? S_STR_RD
                                : (str_fill && str_cnt < str_len2)
                                  ? S_STR_FILL : S_STR_END1;
+                        // MOVCS (NEC V60 manual p.7-58): "copied to the
+                        // destination string until the end of the source
+                        // or destination string is reached or the stop
+                        // character specified by R26 is detected in the
+                        // source string"; CY "Cleared if the stop
+                        // character is found, otherwise set"; R28 / R27
+                        // "the address of the next logical character to
+                        // be transferred". The stop character is moved
+                        // and the pointers end behind it. MAME
+                        // (opMOVSTRUB/UH, bStop) moves it too, leaves the
+                        // pointers ON it and never writes CY.
+                        if (str_stop) begin
+                            if ((mem_rdata & wmask(s2_q))
+                                == {16'd0, str_ch}) begin
+                                flags_wen <= 1'b1;
+                                flags_wdata <= {1'b0, psw[2:0]};
+                                state <= S_STR_END1;
+                            end else if (str_i + 32'd1 == str_dest) begin
+                                flags_wen <= 1'b1;
+                                flags_wdata <= {1'b1, psw[2:0]};
+                            end
+                        end
                     end
                 end
                 S_STR_RD2: state <= S_STR_CMP;
@@ -2567,21 +2823,50 @@ module v60 (
                     // addresses the manual specifies; this follows the
                     // manual, as the core's movcu/skpcu already do for the
                     // same registers.
-                    if (str_c1 != (mem_rdata & wmask(s2_q))) begin
+                    //
+                    // CMPCF (p.7-25): "the shorter string will be
+                    // automatically extended using the fill character in
+                    // R26 to the longer string length", so the walk runs
+                    // to the longer length and a used-up string gives the
+                    // fill character without a bus read; its pointer stays
+                    // just past its last element (S_STR_END1/END2). With no
+                    // disagreement the page's own sentences stand: S "will
+                    // indicate the shorter string", Z "if and only if the
+                    // character strings are of identical length and
+                    // contents". MAME writes the fill character into
+                    // memory behind the shorter string and compares the
+                    // shorter length only.
+                    //
+                    // CMPCS (p.7-26): also stops when "the stop character
+                    // in R26 is detected in either string". CY "Cleared
+                    // if the stop character is detected in either string,
+                    // otherwise it is set", which is read here as holding
+                    // for a disagreement too (one element the stop
+                    // character, the other not: CY = 0). Two equal stop
+                    // characters end it with Z = 1, S = 0 and R28 / R27 on
+                    // them. MAME tests the stop character only after an
+                    // equal pair and leaves Z = 0 there.
+                    if (str_c1 != cmp_c2) begin
                         flags_wen <= 1'b1;
-                        flags_wdata <= {psw[3:2],
-                                        str_c1 > (mem_rdata & wmask(s2_q)),
-                                        1'b0};
+                        flags_wdata <= {str_stop ? !cmp_sd : psw[3], psw[2],
+                                        str_c1 > cmp_c2, 1'b0};
                         state <= S_STR_END1;
-                    end else if (str_i + 32'd1 == str_dest) begin
-                        str_i <= str_i + 32'd1;
+                    end else if (cmp_sd) begin
                         flags_wen <= 1'b1;
-                        flags_wdata <= {psw[3:2], str_cnt > str_len2,
-                                        str_cnt == str_len2};
+                        flags_wdata <= {1'b0, psw[2], 2'b01};
                         state <= S_STR_END1;
                     end else begin
                         str_i <= str_i + 32'd1;
-                        state <= S_STR_RD;
+                        if (str_i + 32'd1 == str_cnt)  str_e1 <= 1'b1;
+                        if (str_i + 32'd1 == str_len2) str_e2 <= 1'b1;
+                        if (str_i + 32'd1 == str_dest) begin
+                            flags_wen <= 1'b1;
+                            flags_wdata <= {str_stop | psw[3], psw[2],
+                                            str_cnt > str_len2,
+                                            str_cnt == str_len2};
+                            state <= S_STR_END1;
+                        end else
+                            state <= S_STR_RD;
                     end
                 end
                 S_STR_FILL: begin
@@ -2591,38 +2876,38 @@ module v60 (
                     // flags unchanged. Write happened combinationally this
                     // cycle. MAME opMOVSTRUB/UH(bFill=1, bStop=0),
                     // op7a.hxx, agrees: fill only when slen < dlen.
+                    // movcfd: the same positions counted from dst's tail
+                    // (str_a2), so after the min(slen, dlen) elements moved
+                    // from the two tails the fill goes on downward to
+                    // dst's head, one falling address after another. MAME's
+                    // two sizes disagree with each other here (the byte
+                    // form fills the tail behind a head-aligned copy, the
+                    // halfword form the head, over what it has just
+                    // copied); its final R28 / R27 are these.
                     str_i <= str_i + 32'd1;
                     if (str_i + 32'd1 == str_len2) state <= S_STR_END1;
                 end
                 S_STR_END1: begin                   // R28 = final src pointer
                     wen <= 1'b1; waddr <= 5'd28;
-                    unique case (str_mode)
-                        // movcfu: str_i has run on through the fill, but
-                        // R28 is the next SOURCE element = src + min*elem
-                        // (manual "address of the next logical character";
-                        // MAME R28 = m_op1 + i taken before the fill loop)
-                        2'd0: wdata <= str_base1
-                            + (str_fill ? str_dest : str_i) * str_elem;
-                        2'd1: wdata <= str_base1
-                            + (str_cnt - str_i - 32'd1) * str_elem;
-                        // skpcd (NEC V60 manual p.7-102, SKPC): the
-                        // element that ended the scan, counted from the
-                        // tail; if none did, the one past the string in
-                        // the scan direction, src - elem (str_i = cnt).
-                        // MAME opSEARCHDB/DH agree on R28.
-                        default: wdata <= str_down
-                            ? str_base1 + (str_cnt - str_i - 32'd1) * str_elem
-                            : str_base1 + str_i * str_elem;
-                    endcase
+                    // (str_a1, the element address at the final index)
+                    // movcfu: str_i has run on through the fill, but
+                    // R28 is the next SOURCE element = src + min*elem
+                    // (manual "address of the next logical character";
+                    // MAME R28 = m_op1 + i taken before the fill loop).
+                    // The downward copy: one element below the last one
+                    // moved, src + (slen - n - 1) * elem.
+                    // skpcd (NEC V60 manual p.7-102, SKPC): the
+                    // element that ended the scan, counted from the
+                    // tail; if none did, the one past the string in
+                    // the scan direction, src - elem (str_i = cnt).
+                    // MAME opSEARCHDB/DH agree on R28.
+                    wdata <= str_a1;
                     state <= S_STR_END2;
                 end
                 S_STR_END2: begin                   // R27 = dst pointer / index
                     wen <= 1'b1; waddr <= 5'd27;
                     unique case (str_mode)
-                        2'd0: wdata <= str_base2 + str_i * str_elem;
-                        2'd1: wdata <= str_base2
-                            + (str_len2 - str_i - 32'd1) * str_elem;
-                        2'd3: wdata <= str_base2 + str_i * str_elem; // cmpc
+                        2'd0, 2'd1, 2'd3: wdata <= str_a2;  // copies, cmpc*
                         // skpcu/skpcd: "the number of characters
                         // (offset) from the start position to the skip
                         // end position" (manual p.7-102). For skpcd the
@@ -2721,11 +3006,41 @@ module v60 (
                     base = is_bf_ins ? op2_ea_q : op1_ea_q;
                     off  = is_bf_ins ? bs_off2  : bs_off1;
                     n    = bf_ext[7] ? rd_a : {25'd0, bf_ext[6:0]};
+                    // the downward search starts at the string's last bit
+                    // (offset + length - 1), as the downward bit-string
+                    // moves do (S_BS_ADDR)
+                    if (sb_down) off = off + n - 32'd1;
                     bs_len <= n;
                     bs_sa <= base + {{3{off[31]}}, off[31:3]};
                     bs_sb <= off[2:0];
                     bs_i  <= 32'd0;
-                    if (is_sb && n == 32'd0) begin
+                    if ((is_bf_ext || is_bf_ins) &&
+                        ((|n[31:6]) ||
+                         ({4'd0, off[2:0]} + {1'b0, n[5:0]}) > 7'd32)) begin
+                        // Illegal Data Field (#20, 1400h). EXTBF p.7-41,
+                        // INSBF p.7-49, CMPBF p.7-23: "The sum of the bit
+                        // offset and the bit field length must not exceed
+                        // thirty-two, otherwise an Illegal Data Field
+                        // exception will occur"; p.8-7: "Should a length
+                        // greater than 32 bits be specified, an illegal
+                        // data field exception will occur"; p.2-8: a field
+                        // starts "at any bit position in memory", subject
+                        // "only to the constraint that the bit field not
+                        // span a length of greater than four bytes".
+                        // "Bit offset" has two readings: the offset as
+                        // written (a displacement or an index register,
+                        // any 32-bit value), or its part within the first
+                        // byte. A field that runs past the fourth byte
+                        // from its first is refused under both, and that
+                        // is the test made here; an offset of 8 or more
+                        // whose field ends inside those four bytes is
+                        // refused only under the first reading and still
+                        // computes (OPEN-QUESTIONS Q68). Until 2026-11-23
+                        // the core computed all of them, on the bits of
+                        // the field that the dword read reached. Nothing
+                        // is read, written or stored.
+                        ins_xcp(3'd4, 16'h1400);
+                    end else if (is_sb && n == 32'd0) begin
                         // empty search: Z = 1, dst = 0, R28 untouched (MAME's
                         // loop never runs)
                         flags_wen <= 1'b1;
@@ -2760,13 +3075,22 @@ module v60 (
                 // final bit; CY/OV/S unchanged. The offset is relative to the
                 // start, as MAME writes it and as radmu's decoder needs (it
                 // adds dst + 1 to its own bit cursor, 07FD2E).
+                // sch0bsd / sch1bsd (2026-11-23; no game runs one and MAME
+                // has neither): the same scan from the string's last bit
+                // toward its first. dst is again the number of bits passed
+                // from the starting bit, which here is the tail, as skpcd /
+                // schcd count their elements (Q47); none found: blen, "the
+                // bit offset of the next logical bit string after the
+                // searched bit string" taken in the direction of the scan.
+                // The page does not say from which end a downward offset is
+                // counted (OPEN-QUESTIONS Q68).
                 S_SB_RD: state <= S_SB_CAP;          // byte read (comb)
                 S_SB_CAP: begin
                     bs_sd <= mem_rdata[7:0];
                     state <= S_SB_BIT;
                 end
                 S_SB_BIT: begin
-                    if (bs_sd[bs_sb] == (exec_q == 8'd73)) begin
+                    if (bs_sd[bs_sb] == sb_one) begin
                         wen <= 1'b1; waddr <= 5'd28; wdata <= bs_sa;
                         flags_wen <= 1'b1;
                         flags_wdata <= {psw[3:1], 1'b0};
@@ -2780,9 +3104,9 @@ module v60 (
                         state <= S_WB;
                     end else begin
                         bs_i <= bs_i + 32'd1;
-                        bs_sb <= bs_sb + 3'd1;
-                        if (bs_sb == 3'd7) begin
-                            bs_sa <= bs_sa + 32'd1;
+                        bs_sb <= sb_down ? bs_sb - 3'd1 : bs_sb + 3'd1;
+                        if (bs_sb == (sb_down ? 3'd0 : 3'd7)) begin
+                            bs_sa <= sb_down ? bs_sa - 32'd1 : bs_sa + 32'd1;
                             state <= S_SB_RD;
                         end
                     end

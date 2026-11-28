@@ -859,8 +859,8 @@ endfunction
 function automatic logic [7:0] v60_exectab_58 (input logic [4:0] sub);
     case (sub)
         5'h00: v60_exectab_58 = 8'h3D;
-        5'h01: v60_exectab_58 = 8'hFD;
-        5'h02: v60_exectab_58 = 8'hFD;
+        5'h01: v60_exectab_58 = 8'h77;
+        5'h02: v60_exectab_58 = 8'h78;
         5'h03: v60_exectab_58 = 8'hFF;
         5'h04: v60_exectab_58 = 8'hFF;
         5'h05: v60_exectab_58 = 8'hFF;
@@ -869,8 +869,8 @@ function automatic logic [7:0] v60_exectab_58 (input logic [4:0] sub);
         5'h08: v60_exectab_58 = 8'h32;
         5'h09: v60_exectab_58 = 8'h33;
         5'h0A: v60_exectab_58 = 8'h3E;
-        5'h0B: v60_exectab_58 = 8'hFD;
-        5'h0C: v60_exectab_58 = 8'hFD;
+        5'h0B: v60_exectab_58 = 8'h76;
+        5'h0C: v60_exectab_58 = 8'h75;
         5'h0D: v60_exectab_58 = 8'hFF;
         5'h0E: v60_exectab_58 = 8'hFF;
         5'h0F: v60_exectab_58 = 8'hFF;
@@ -935,8 +935,8 @@ endfunction
 function automatic logic [7:0] v60_exectab_5A (input logic [4:0] sub);
     case (sub)
         5'h00: v60_exectab_5A = 8'h3D;
-        5'h01: v60_exectab_5A = 8'hFD;
-        5'h02: v60_exectab_5A = 8'hFD;
+        5'h01: v60_exectab_5A = 8'h77;
+        5'h02: v60_exectab_5A = 8'h78;
         5'h03: v60_exectab_5A = 8'hFF;
         5'h04: v60_exectab_5A = 8'hFF;
         5'h05: v60_exectab_5A = 8'hFF;
@@ -945,8 +945,8 @@ function automatic logic [7:0] v60_exectab_5A (input logic [4:0] sub);
         5'h08: v60_exectab_5A = 8'h32;
         5'h09: v60_exectab_5A = 8'h33;
         5'h0A: v60_exectab_5A = 8'h3E;
-        5'h0B: v60_exectab_5A = 8'hFD;
-        5'h0C: v60_exectab_5A = 8'hFD;
+        5'h0B: v60_exectab_5A = 8'h76;
+        5'h0C: v60_exectab_5A = 8'h75;
         5'h0D: v60_exectab_5A = 8'hFF;
         5'h0E: v60_exectab_5A = 8'hFF;
         5'h0F: v60_exectab_5A = 8'hFF;
@@ -973,9 +973,9 @@ endfunction
 function automatic logic [7:0] v60_exectab_5B (input logic [4:0] sub);
     case (sub)
         5'h00: v60_exectab_5B = 8'h48;
-        5'h01: v60_exectab_5B = 8'hFD;
+        5'h01: v60_exectab_5B = 8'h79;
         5'h02: v60_exectab_5B = 8'h49;
-        5'h03: v60_exectab_5B = 8'hFD;
+        5'h03: v60_exectab_5B = 8'h7A;
         5'h04: v60_exectab_5B = 8'hFF;
         5'h05: v60_exectab_5B = 8'hFF;
         5'h06: v60_exectab_5B = 8'hFF;
@@ -1185,5 +1185,33 @@ function automatic logic [7:0] v60_exectab_C7 (input logic [4:0] sub);
         5'h06: v60_exectab_C7 = 8'h9D;
         5'h07: v60_exectab_C7 = 8'h9F;
         default: ;
+    endcase
+endfunction
+
+// addressing-mode legality by exec id, from docs/v60_amtab.json (the manual's
+// per-instruction tables): {op1, op2}, each {rx, mb, ib, ma, ia} = register
+// illegal, memory not valid, immediate not valid, and whether that is the
+// Reserved (1) or the Illegal (0) Addressing Mode exception
+function automatic logic [9:0] v60_amtab (input logic [7:0] ex);
+    case (ex)
+        8'd0, 8'd1, 8'd3, 8'd4, 8'd5, 8'd6, 8'd7, 8'd10, 8'd11, 8'd12, 8'd13, 8'd14, 8'd15, 8'd16, 8'd17, 8'd18, 8'd20, 8'd21, 8'd22, 8'd23, 8'd30, 8'd33, 8'd34, 8'd35, 8'd36, 8'd42, 8'd54, 8'd56, 8'd57, 8'd58, 8'd59, 8'd60, 8'd74, 8'd75, 8'd76, 8'd80, 8'd81, 8'd85, 8'd114, 8'd115:
+            v60_amtab = 10'b00000_00100;
+        8'd70, 8'd71, 8'd113:
+            v60_amtab = 10'b00000_10100;
+        8'd8, 8'd9, 8'd38, 8'd82, 8'd90:
+            v60_amtab = 10'b00100_00000;
+        8'd84:
+            v60_amtab = 10'b00101_00100;
+        8'd91:
+            v60_amtab = 10'b01100_00100;
+        8'd41:
+            v60_amtab = 10'b01110_00100;
+        8'd25, 8'd26, 8'd52, 8'd55, 8'd64, 8'd93, 8'd109, 8'd110, 8'd111:
+            v60_amtab = 10'b10100_00000;
+        8'd19, 8'd67, 8'd68, 8'd69, 8'd72, 8'd73, 8'd112, 8'd121, 8'd122:
+            v60_amtab = 10'b10100_00100;
+        8'd50, 8'd51, 8'd61, 8'd62, 8'd63, 8'd65, 8'd66, 8'd94, 8'd95, 8'd96, 8'd97, 8'd98, 8'd99, 8'd100, 8'd101, 8'd102, 8'd103, 8'd104, 8'd105, 8'd106, 8'd107, 8'd117, 8'd118, 8'd119, 8'd120:
+            v60_amtab = 10'b10100_10100;
+        default: v60_amtab = 10'd0;
     endcase
 endfunction

@@ -352,11 +352,56 @@ module s32_video (
     logic [15:0] pal_wdata;   // CPU write data, converted for the window
     assign pal_wdata = cpu_addr_q[15] ? cram_w2n(cpu_wdata_q) : cpu_wdata_q;
 
+    // ---- palette write to both halves ($61004E bit 7 or bit 11) ----
+    // While the gradation enable (bit 7) or the blend enable (bit 11) of
+    // $61004E is set, a CPU write to palette entry n also lands in entry
+    // n ^ $2000. MAME segas32.cpp paletteram_w ("if blending is enabled,
+    // writes go to both halves of palette RAM", mask 0x0880); s32tech
+    // gives the two bits and says nothing of the palette. The board does
+    // something of the kind: SegaSonic's opening chase sets $61004E =
+    // $00A4, loads its palette through $608000-$60BFFF and then waits at
+    // $017921 for $60C3A0 (entry $21D0, never written by the game) to
+    // read $07B0, the word it wrote to $6083A0; only then does it build
+    // the sky and trees (NBG3), and a board recording shows them. Without
+    // this the scene ran with a black sky (OPEN-QUESTIONS Q77).
+    // What the chip does inside is not known: one address bit ignored on
+    // CPU accesses would pass the game's test as well, and would leave
+    // the upper half as it was once the bits are cleared. MAME's reading
+    // is the one implemented.
+    //
+    // The second write is the clock after the first, with the same word.
+    // The bus fabric merges a byte write into a full word from the entry
+    // it addresses (s32_v60bus), so the other half receives that entry's
+    // other byte, where MAME keeps the other half's own.
+    // The fabric starts no access on the clock after a write, so port A
+    // is free then (checked below in simulation).
+    logic        pal_both;            // from the mixer's register file
+    logic        pal_we_now, pal2_we;
+    logic [13:0] pal2_addr;
+    logic [15:0] pal2_data;
+    assign pal_we_now = q_sel_pal && cpu_we_q;
+    always_ff @(posedge clk) begin
+        pal2_we   <= !rst && pal_we_now && pal_both;
+        pal2_addr <= {~cpu_addr_q[14], cpu_addr_q[13:1]};
+        pal2_data <= pal_wdata;
+    end
+    logic        pal_wr;              // either write, as the RAMs see it
+    logic [13:0] pal_wa;
+    logic [15:0] pal_wd;
+    assign pal_wr = pal_we_now || pal2_we;
+    assign pal_wa = pal2_we ? pal2_addr : cpu_addr_q[14:1];
+    assign pal_wd = pal2_we ? pal2_data : pal_wdata;
+    // synthesis translate_off
+    always @(posedge clk)
+        if (!rst && pal2_we && cpu_req_q)
+            $error("s32_video: CPU access on the clock of the second palette write");
+    // synthesis translate_on
+
     logic [15:0] pal_a_qa, pal_a_qb;
 
-    // pal_a port A: CPU read/write. Its read address must be the same plain
-    // signal as the write address: an address mux here makes Quartus 17
-    // build the RAM from registers, which does not fit.
+    // pal_a port A: CPU read/write, one address for both (s32_tdp is an
+    // explicit altsyncram, so the address may be a mux: it is the CPU's
+    // address except on the clock of the second write above).
     //
     // OREGB=1: the mixer reads a new entry every pixel, at addresses that
     // jump all over the 16K RAM, so its read uses the M10K's own output
@@ -364,8 +409,8 @@ module s32_video (
     // needs no output register.
     s32_tdp #(.AW(14), .DW(16), .OREGB(1)) u_pal_a (
         .clk(clk),
-        .we_a(q_sel_pal && cpu_we_q), .addr_a(cpu_addr_q[14:1]),
-        .d_a(pal_wdata), .q_a(pal_a_qa),
+        .we_a(pal_wr), .addr_a(pal_wa),
+        .d_a(pal_wd), .q_a(pal_a_qa),
         .we_b(1'b0), .addr_b(paa_e), .d_b(16'd0), .q_b(pal_a_qb)
     );
     // CPU read returns the window format for $608000+ (native for $600000)
@@ -376,8 +421,8 @@ module s32_video (
     logic [15:0] pal_b_qb;
     s32_tdp #(.AW(14), .DW(16), .OREGB(1)) u_pal_b (
         .clk(clk),
-        .we_a(q_sel_pal && cpu_we_q), .addr_a(cpu_addr_q[14:1]),
-        .d_a(pal_wdata), .q_a(),
+        .we_a(pal_wr), .addr_a(pal_wa),
+        .d_a(pal_wd), .q_a(),
         .we_b(1'b0), .addr_b(pab_e), .d_b(16'd0), .q_b(pal_b_qb)
     );
 
@@ -400,13 +445,12 @@ module s32_video (
     logic        pcol_a_d1, pcol_a_d2, pcol_b_d1, pcol_b_d2;
     logic [15:0] pwd_d1, pwd_d2;
     logic [15:0] pal_byp_hits;
-    wire pal_we_now = q_sel_pal && cpu_we_q;
     always_ff @(posedge clk) begin
-        pcol_a_d1 <= pal_we_now && (cpu_addr_q[14:1] == paa_e);
-        pcol_b_d1 <= pal_we_now && (cpu_addr_q[14:1] == pab_e);
+        pcol_a_d1 <= pal_wr && (pal_wa == paa_e);
+        pcol_b_d1 <= pal_wr && (pal_wa == pab_e);
         pcol_a_d2 <= pcol_a_d1;
         pcol_b_d2 <= pcol_b_d1;
-        pwd_d1    <= pal_wdata;
+        pwd_d1    <= pal_wd;
         pwd_d2    <= pwd_d1;
         if (rst) pal_byp_hits <= 16'd0;
         else if (cen_mix && (pcol_a_d2 || pcol_b_d2)
@@ -436,7 +480,8 @@ module s32_video (
     assign r00 = vreg(8'h00);
     assign r02 = vreg(8'h02);
     assign r8e = vreg(8'h8E);
-    // $31FF8E bits 8-11: NBG0-3 draw pen 0 (OPEN-QUESTIONS Q14). MAME leaves
+    // $31FF8E bits 8-11: NBG0-3 draw pen 0 of the tiles whose name word has
+    // bit 13 set (the renderers; OPEN-QUESTIONS Q14). MAME leaves
     // these bits unread; S32_OPAQUE_MAME (benches only,
     // sim/s32_video_mixfuzz.sh) does the same, so that a fuzz sample which
     // differs from MAME can be told apart: this known difference, or a new
@@ -1143,7 +1188,8 @@ module s32_video (
         .pal_re_a(), .pal_addr_a(paa), .pal_rdata_a(prda),
         .pal_re_b(), .pal_addr_b(pab), .pal_rdata_b(prdb),
         .rgb_valid(rgb_valid), .rgb(mix_rgb),
-        .spr_grp_w7(spr_grp_w7)
+        .spr_grp_w7(spr_grp_w7),
+        .pal_both(pal_both)
     );
 
     // -------------------------------------------------- line sequencer
