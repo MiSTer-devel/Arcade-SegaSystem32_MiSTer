@@ -184,9 +184,32 @@ module s32_sprite (
     logic [19:0] scan_left;
     logic        first_word;          // next S_WORD_WAIT starts at skip_nib0
 
-    // pattern-word prefetch (header): pf_have = rom_rdata holds curaddr+1
+    // pattern-word prefetch (header): pf_have = rom_d holds curaddr+1
     logic        pf_have;
     logic        pf_issue;
+
+    // Read data as the engine sees it (2026-12-04). Both read ports answer
+    // one clk after a read: the sprite-RAM port (s32_v60bus) registers
+    // sr_rdata on every clk that sr_re is high, the sprite-ROM port
+    // (s32_board) srom_data on every cen_spr clk that rom_re is high. The
+    // engine issues a read on a clk with cen high and takes the data on its
+    // next cen-high clk, so a cen-low clk in between let the port read again
+    // at whatever the frozen state then presented: in S_PKT_RD that is the
+    // next word, and the packet came out shifted by one. cen drops for frame
+    // buffer back-pressure (s32_board cen_spr's fbw_ok) and, since the walk
+    // runs during the erase sweep (7c58893, s32_sprite_top e_hold), the
+    // sweep fills that queue all the time: Air Rescue's title read its
+    // self-jump 8002 as the next word 1f3f and drew its list without the
+    // group origin, at the top-left corner. sim/s32_sys's memories never
+    // stall, so only sim/s32_board showed it. Each port's word is now kept
+    // from the clk after the read that issued it until the next one.
+    logic        sr_pend, rom_pend;      // last clk issued a read (cen high)
+    logic [15:0] sr_hold;
+    logic [31:0] rom_hold;
+    logic [15:0] sr_d;
+    logic [31:0] rom_d;
+    assign sr_d  = sr_pend  ? sr_rdata  : sr_hold;
+    assign rom_d = rom_pend ? rom_rdata : rom_hold;
 
     always_comb begin
         if (bpp8)
@@ -243,6 +266,22 @@ module s32_sprite (
     assign rom_re = ((state == S_WORD_RD) && !fromram) || pf_issue;
     assign rom_addr = {bank, pf_issue ? (curaddr + 20'd1) : curaddr};
 
+    // the read data latches (sr_d / rom_d, above): the clk after an issuing
+    // clk holds that read's word on the port, whatever cen does then
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            sr_pend  <= 1'b0;
+            rom_pend <= 1'b0;
+            sr_hold  <= 16'd0;
+            rom_hold <= 32'd0;
+        end else begin
+            sr_pend  <= cen && sr_re;
+            rom_pend <= cen && rom_re;
+            if (sr_pend)  sr_hold  <= sr_rdata;
+            if (rom_pend) rom_hold <= rom_rdata;
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (rst) begin
             state <= S_IDLE;
@@ -277,11 +316,11 @@ module s32_sprite (
                 S_PKT_RD: begin
                     pkt_i <= pkt_i + 4'd1;
                     if (pkt_i != 4'd0)
-                        pkt[pkt_i[2:0] - 3'd1] <= sr_rdata;
+                        pkt[pkt_i[2:0] - 3'd1] <= sr_d;
                     if (pkt_i == 4'd7) state <= S_PKT_LAST;
                 end
                 S_PKT_LAST: begin
-                    pkt[7] <= sr_rdata;
+                    pkt[7] <= sr_d;
                     pkt_i <= 4'd0;
                     state <= S_DECODE;
                 end
@@ -401,12 +440,12 @@ module s32_sprite (
                     lut_i <= lut_i + 5'd1;
                     if (lut_i != 5'd0)
                         indtable[lut_i[3:0] - 4'd1] <=
-                            (sr_rdata & (bpp8 ? 16'hFFF0 : 16'hFFFF))
+                            (sr_d & (bpp8 ? 16'hFFF0 : 16'hFFFF))
                             | (ctl0a[0] ? 16'h8000 : 16'h0000);
                     if (lut_i == 5'd15) state <= S_LUT_LAST;
                 end
                 S_LUT_LAST: begin
-                    indtable[15] <= (sr_rdata &
+                    indtable[15] <= (sr_d &
                                      (bpp8 ? 16'hFFF0 : 16'hFFFF))
                                   | (ctl0a[0] ? 16'h8000 : 16'h0000);
                     div_second <= 1'b0;
@@ -570,19 +609,19 @@ module s32_sprite (
                         state <= S_WORD_WAIT;
                     end
                     if (fromram && word_half)
-                        word_lo <= sr_rdata;    // low half arrived
+                        word_lo <= sr_d;    // low half arrived
                 end
                 S_WORD_WAIT: begin
                     // patterns from sprite RAM stream the lowest CPU-address
                     // byte first (MSB), matching MAME's spriteram_w dword
                     // {byte0,byte1,byte2,byte3}. word_lo = even word (bytes
-                    // 0,1), sr_rdata = odd word (bytes 2,3); 16-bit words
+                    // 0,1), sr_d = odd word (bytes 2,3); 16-bit words
                     // are little-endian, so [7:0] is the low byte. ROM
-                    // patterns already arrive big-endian (rom_rdata).
+                    // patterns already arrive big-endian (rom_d).
                     word_q <= fromram
                         ? {word_lo[7:0], word_lo[15:8],
-                           sr_rdata[7:0], sr_rdata[15:8]}
-                        : rom_rdata;
+                           sr_d[7:0], sr_d[15:8]}
+                        : rom_d;
                     pf_have <= 1'b0;
                     if (scan_left != 20'd0)
                         state <= S_SCAN;
@@ -647,7 +686,7 @@ module s32_sprite (
                                 state <= S_ROW_NEXT;
                             else begin
                                 xacc    <= xn - 26'h10000;
-                                word_q  <= rom_rdata;
+                                word_q  <= rom_d;
                                 nib_i   <= 3'd0;
                                 curaddr <= curaddr + 20'd1;
                                 pf_have <= 1'b0;
@@ -663,7 +702,7 @@ module s32_sprite (
                             else if (x == xtarget)
                                 state <= S_ROW_NEXT;
                             else if (pf_have) begin
-                                word_q  <= rom_rdata;
+                                word_q  <= rom_d;
                                 nib_i   <= 3'd0;
                                 curaddr <= curaddr + 20'd1;
                                 pf_have <= 1'b0;
