@@ -23,6 +23,14 @@
 //     ~250 Hz: ~0.34 s across the range), and for P1 the mouse moves it one
 //     count per mouse count. Either takes the aim from the stick, and it
 //     stays where it is left.
+//   - a d-pad axis counts only while the stick's same axis rests in its
+//     +-7 dead zone. MiSTer sets the d-pad bits from a deflected stick
+//     (docs/arescue-bringup.md §6), so without this a pad's stick
+//     moved the aim twice: as the pointer, and through its own d-pad bits,
+//     3 counts a tick on to the edge. With the OSD's Y reversal those bits
+//     pushed the other way and won, so Inverted did nothing on an Xbox
+//     pad's stick (GitHub issue #6, owner on silicon 2026-12-12). A d-pad
+//     on its own, with the stick at rest, is unchanged.
 //   - the stick takes the aim back once it moves more than STICK_GRAB counts
 //     on either axis from where it stood when it lost it, so a thumbstick
 //     resting slightly off centre does not drag a d-pad aim back.
@@ -51,6 +59,12 @@
 // exactly, as the potentiometers do, for a lightgun. A GUN ADJUSTMENT that
 // sets limits outside $40-$C0 puts the screen edge beyond a moved aim's
 // reach; the stick pointer still reaches it.
+// With `inv_y` = 1 (S32.sv's OSD "Stick Y", Inverted; GitHub issue #6, a
+// flight stick that reads the other way round) the stick's Y is reversed
+// before anything else sees it, in all four modes: as a pointer, pushed
+// forward points the gun down, and in relative mode it moves the aim down.
+// -128 reads as +127 (no 8-bit +128). The d-pad and the mouse are not
+// reversed. A usability setting, not hardware.
 // Reset centres the aim and gives it to the stick. The game maps the range
 // to the screen with its own GUN ADJUSTMENT (service mode; the factory
 // EEPROM carries a calibration), which also calibrates a lightgun. The rates,
@@ -61,8 +75,11 @@
 // and two 8-bit relative-mode fractions; their step/clamp adders and
 // compares.
 //
-// Timing: the stick, y_lo, rel and win go through one register stage
-// (p_q, ylo_q, rel_q, win_q), and so does the relative step: sx_q / sy_q
+// Timing: the stick, the d-pad, y_lo, rel, win and inv_y go through one
+// register stage (p_q, dp_q, ylo_q, rel_q, win_q, invy_q; the reversal is
+// one negate ahead of point() in that stage, and dp_q is the d-pad already
+// masked by the stick's dead zone, so the stick and its d-pad bits stay
+// aligned), and so does the relative step: sx_q / sy_q
 // hold fraction + scaled deflection, worked out every clock, so a tick only
 // adds their whole part to the aim. Without that, stick -> dead zone ->
 // shift -> fraction add -> clamp -> d-pad step -> mouse add -> window was
@@ -82,6 +99,7 @@ module s32_gun_aim #(
     input  logic [7:0]  y_lo,          // Y's lowest value (Alien3 $01)
     input  logic [1:0]  rel,           // 0 stick points; 1-3 stick moves
     input  logic        win,           // 1: moved aims in $40-$C0, half rate
+    input  logic        inv_y,         // 1: the stick's Y reversed (OSD)
     input  logic [3:0]  dpad1,         // MiSTer order: [0]R [1]L [2]D [3]U
     input  logic [3:0]  dpad2,
     input  logic [15:0] stick1,        // left stick: [7:0] X, [15:8] Y,
@@ -111,6 +129,16 @@ module s32_gun_aim #(
         y = stick[15:8] ^ 8'h80;
         point = {(y < lo) ? lo : y, stick[7:0] ^ 8'h80};
     endfunction
+    // the OSD's Y reversal: Y negated, -128 to +127
+    function automatic [15:0] flip_y (input [15:0] stick, input inv);
+        flip_y = !inv ? stick
+               : {(stick[15:8] == 8'h80) ? 8'h7F : 8'd0 - stick[15:8],
+                  stick[7:0]};
+    endfunction
+    // a stick axis out of its dead zone (the relative step's +-7)
+    function automatic logic defl (input [7:0] v);
+        defl = ($signed(v) > 8'sd7) || ($signed(v) < -8'sd7);
+    endfunction
     function automatic logic far (input [7:0] a, input [7:0] b);
         far = ((a > b) ? a - b : b - a) > STICK_GRAB;
     endfunction
@@ -136,26 +164,35 @@ module s32_gun_aim #(
     logic        own [0:1];                  // 1 = the stick has the aim
     // input stage (see Timing above)
     logic [15:0] p_q [0:1];                  // point(stick)
+    logic  [3:0] dp_q [0:1];                 // d-pad, axes the stick holds masked
     logic signed [11:0] sx_q [0:1], sy_q [0:1];   // frac + rel_in(stick)
     logic  [7:0] ylo_q;                      // reload every clock, no power-up value
     logic  [1:0] rel_q;
     logic        win_q;
+    logic        invy_q;
     initial for (int n = 0; n < 2; n++) begin
         aim[n] = 16'h8080; ref_q[n] = 16'h8080; own[n] = 1'b1;
         frac[n][0] = 8'h80; frac[n][1] = 8'h80;
         p_q[n] = 16'h8080; sx_q[n] = 12'sh080; sy_q[n] = 12'sh080;
+        dp_q[n] = 4'd0;
     end
 
     always_ff @(posedge clk) begin
         ylo_q <= y_lo;
         rel_q <= rel;
         win_q <= win;
+        invy_q <= inv_y;
         for (int n = 0; n < 2; n++) begin
-            p_q[n]  <= point(n == 0 ? stick1 : stick2, ylo_q);
+            logic [15:0] st;
+            st = flip_y(n == 0 ? stick1 : stick2, invy_q);
+            p_q[n]  <= point(st, ylo_q);
+            // [1:0] R/L dropped while X is deflected, [3:2] D/U while Y is
+            dp_q[n] <= (n == 0 ? dpad1 : dpad2)
+                     & ~{{2{defl(st[15:8])}}, {2{defl(st[7:0])}}};
             sx_q[n] <= $signed({4'd0, frac[n][0]})
-                     + rel_in(n == 0 ? stick1[7:0]  : stick2[7:0],  rel_q, win_q);
+                     + rel_in(st[7:0],  rel_q, win_q);
             sy_q[n] <= $signed({4'd0, frac[n][1]})
-                     + rel_in(n == 0 ? stick1[15:8] : stick2[15:8], rel_q, win_q);
+                     + rel_in(st[15:8], rel_q, win_q);
         end
     end
 
@@ -166,7 +203,7 @@ module s32_gun_aim #(
             logic        dmove, mmove;
             logic signed [11:0] sx, sy;      // relative mode: frac + step
             p  = p_q[n];
-            dp = (n == 0) ? dpad1 : dpad2;
+            dp = dp_q[n];
             dmove = tick & |dp;
             mmove = (n == 0) & mouse_ev & (|mouse_dx | |mouse_dy);
             a = aim[n];

@@ -94,6 +94,7 @@ localparam CONF_STR = {
 	"-;",
 	"O[10],Service,Off,On;",
 	"H2O[55:54],Stick aim,Absolute,Relative slow,Relative medium,Relative fast;",
+	"H2O[56],Stick Y,Normal,Inverted;",
 	"-;",
 	"T[0],Reset;",
 	"J1,Attack,Jump,Magic,Start,Coin,Service,Test,Button 4,Button 5,Button 6;",
@@ -837,7 +838,13 @@ s32_pedals pedals
 // at one of three speeds, for thumbsticks; Absolute stays the default
 // because a lightgun needs it. In Jurassic Park a moved aim stays inside the
 // $40-$C0 window the game maps to the screen, at half the stick rate
-// (docs/jpark-bringup.md §3). Usability settings, not hardware.
+// (docs/jpark-bringup.md §3). The OSD "Stick Y" (O[56], same two cabinets)
+// reverses the stick's Y, pointer and relative alike, for a flight stick
+// that reads the other way round (GitHub issue #6); the d-pad and the mouse
+// keep their direction. A d-pad axis is ignored while the stick's same axis
+// is deflected: MiSTer sets the d-pad bits from a deflected stick, and they
+// moved the aim against the reversal (s32_gun_aim). Usability settings, not
+// hardware.
 wire [31:0] gun_ain;
 assign gun_cab = gun_harness | jp_cab;
 s32_gun_aim gun_aim
@@ -846,6 +853,7 @@ s32_gun_aim gun_aim
 	.y_lo(jp_cab ? 8'h00 : 8'h01),                // Jurassic Park: no MINMAX
 	.rel(status[55:54]),                          // OSD Stick aim
 	.win(jp_cab),                                 // Jurassic Park: $40-$C0 window
+	.inv_y(status[56]),                           // OSD Stick Y
 	.dpad1(joystick_0[3:0]), .dpad2(joystick_1[3:0]),
 	.stick1(stick_0), .stick2(stick_1),
 	.mouse_ev(mouse_ev), .mouse_dx(mouse_dx), .mouse_dy(mouse_dy),

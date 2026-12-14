@@ -187,10 +187,15 @@ reads through the same A/D converter. Each player's left analog stick points
 that player's gun, and a USB lightgun set to report its aim as an analog
 stick does the same. The D-pad, and for player 1 a USB mouse, also move the
 aim, which then stays where it is left, as a mounted gun does; the stick
-takes the aim back as soon as it moves. For a thumbstick, the OSD's Stick
+takes the aim back as soon as it moves. The D-pad moves an axis only while
+the stick's same axis is at rest, since MiSTer also presses the D-pad when
+the stick is pushed. For a thumbstick, the OSD's Stick
 aim option (shown for the gun games) makes the stick move the aim instead,
 at a slow, medium or fast speed, and the aim stays where the stick is
-released; Absolute, the default, is what a lightgun needs. Fire (the trigger) is A and Bomb
+released; Absolute, the default, is what a lightgun needs. The OSD's Stick
+Y option reverses the stick's up and down (for a flight stick that reads
+the other way round), in every Stick aim mode; the D-pad and the mouse
+keep their direction. Fire (the trigger) is A and Bomb
 (the gun's button) B; for player 1, the mouse's left button also fires and
 its right button bombs, so a mouse, or a lightgun reporting as one, plays
 on its own. Coin is Select. There are no start buttons: insert coins and pull a
@@ -220,7 +225,7 @@ channels every frame and never uses them, so nothing is connected there.
 
 **Jurassic Park** is played with two mounted guns, read and aimed exactly
 as Alien3's (left analog stick or a USB lightgun reporting as one; the
-D-pad, and for player 1 a mouse; the same Stick aim option). Fire (the
+D-pad, and for player 1 a mouse; the same Stick aim and Stick Y options). Fire (the
 trigger) is A, and for player 1 also the mouse's left button; Start is Start
 and Coin is Select; Service and Test have no default. The cabinet's seat
 moved on a motion drive board, which the core does not move; at every
